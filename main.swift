@@ -174,6 +174,17 @@ struct WindowChrome: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
+// MARK: - 编辑区主题(参考 Bear / Typora 的暖纸排版)
+// 亮色=暖纸米白,深色=带温度的深墨;侧栏保持系统材质,形成层次对比
+extension Color {
+    static let shanjiEditorPaper = Color(nsColor: NSColor(name: "shanjiEditorPaper") { appearance in
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return dark
+            ? NSColor(srgbRed: 0.106, green: 0.118, blue: 0.133, alpha: 1)   // 深墨 #1B1E22
+            : NSColor(srgbRed: 0.996, green: 0.980, blue: 0.945, alpha: 1)   // 暖纸 #FEFAF1
+    })
+}
+
 // MARK: - 根布局
 
 struct ContentView: View {
@@ -416,6 +427,7 @@ struct EditorView: View {
             Divider()
             statusBar
         }
+        .background(Color.shanjiEditorPaper)
         // 无标题栏(navigationTitle 会生成隐式窗口工具栏,把内容压下 ~52pt,故去掉)
         .sheet(isPresented: $showHistory) {
             HistorySheet(store: store)
@@ -511,18 +523,19 @@ struct EditorView: View {
         ZStack(alignment: .topLeading) {
             if store.currentNote != nil {
                 TextEditor(text: $store.draft)
-                    .font(.system(size: 16))
-                    .lineSpacing(7)              // Bear 式舒适行距
+                    .font(.system(size: 16, design: .rounded))   // 拉丁字母圆润体(中文落回苹方)
+                    .lineSpacing(7)                              // Bear 式舒适行距
+                    .scrollContentBackground(.hidden)            // 露出暖纸主题底色
                     .focused($editorFocused)
-                    .padding(.horizontal, 30)
-                    .padding(.top, 16)
+                    .padding(.horizontal, 36)
+                    .padding(.top, 18)
                     .onChange(of: store.draft) { _, _ in store.scheduleSave() }
                 if store.draft.isEmpty {
                     Text("开始输入…\n第一行会作为标题,正文里写 #标签 可以归类")
-                        .font(.system(size: 16))
+                        .font(.system(size: 16, design: .rounded))
                         .foregroundColor(.secondary.opacity(0.55))
                         .lineSpacing(7)
-                        .padding(.horizontal, 34)
+                        .padding(.horizontal, 40)
                         .padding(.top, 18)
                         .allowsHitTesting(false)
                 }
