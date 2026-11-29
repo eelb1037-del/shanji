@@ -156,6 +156,28 @@ final class ClosureMenuTarget: NSObject {
     @objc func fire() { handler() }
 }
 
+/// 侧栏顶条捕获器:单击拖动窗口,双击切换全屏(macOS 标题栏惯例)。
+/// 插在窗口框架层、系统标题栏容器之下(红绿灯优先),只覆盖侧栏条宽度——
+/// 编辑区顶栏有按钮,不能盖;宽度跟随侧栏分栏。
+final class TitlebarStripCatcher: NSView {
+    weak var widthTracker: NSView?
+
+    override func hitTest(_ point: NSPoint) -> NSView? { bounds.contains(point) ? self : nil }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount >= 2 {
+            window?.toggleFullScreen(nil)
+        } else {
+            window?.performDrag(with: event)   // 单击拖动,松开即止
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        if let w = widthTracker?.frame.width, w > 0 { frame.size.width = w }
+    }
+}
+
 // 隐藏标题栏后系统不再提供拖动条:让空白背景可拖动窗口
 // (等效 md-reader 的 -webkit-app-region: drag;可交互区域不受影响)
 struct WindowChrome: NSViewRepresentable {
@@ -168,10 +190,41 @@ struct WindowChrome: NSViewRepresentable {
             w.isMovableByWindowBackground = true
             // macOS 26 会给有标题的无边框窗口在底部渲染浮动标题徽章,清掉
             w.title = ""
+            installTitlebarStripCatcher(w)
         }
         return v
     }
     func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+/// 把顶条捕获器装进窗口框架层(红绿灯容器之下);宽度跟踪侧栏分栏
+private func installTitlebarStripCatcher(_ w: NSWindow) {
+    guard let frameView = w.contentView?.superview,
+          let root = w.contentView else { return }
+    let catcher = TitlebarStripCatcher()
+    // 找侧栏分栏(NSSplitView 里宽度较小的那个 wrapper)作为宽度基准
+    func sidebarWrapper(_ view: NSView) -> NSView? {
+        let name = String(describing: type(of: view))
+        if name.hasPrefix("NSHostingView") && name.contains("SidebarStyleContext") {
+            var cur: NSView? = view
+            while let p = cur?.superview, !String(describing: type(of: p)).contains("SplitView") { cur = p }
+            return cur
+        }
+        for s in view.subviews { if let f = sidebarWrapper(s) { return f } }
+        return nil
+    }
+    let wrapper = sidebarWrapper(root)
+    catcher.widthTracker = wrapper
+    let stripWidth = wrapper?.frame.width ?? 264
+    catcher.frame = NSRect(x: 0, y: w.frame.height - 38, width: stripWidth, height: 38)
+    catcher.autoresizingMask = [.minYMargin]   // 贴顶;宽度由 layout() 跟随侧栏
+    // 插到系统标题栏容器之下:红绿灯的点击优先
+    let titlebar = frameView.subviews.first { String(describing: type(of: $0)).contains("Titlebar") }
+    if let tb = titlebar {
+        frameView.addSubview(catcher, positioned: .below, relativeTo: tb)
+    } else {
+        frameView.addSubview(catcher)
+    }
 }
 
 // MARK: - 编辑区主题(参考 Bear / Typora 的暖纸排版)
