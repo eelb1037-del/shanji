@@ -1,0 +1,4 @@
+build/
+build-test/
+.DS_Store
+packaging/AppIcon.iconset/

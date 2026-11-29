@@ -1,0 +1,396 @@
+// 闪记 — 原生界面(SwiftUI)
+// 设计原则(来自竞品调研):打开即写、零配置、搜索优先、标签扁平、数据可迁出。
+
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+@main
+struct ShanjiApp: App {
+    var body: some Scene {
+        Window("闪记", id: "main") {
+            ContentView()
+        }
+        .defaultSize(width: 1060, height: 680)
+    }
+}
+
+// MARK: - 根布局
+
+struct ContentView: View {
+    @StateObject private var store = NoteStore()
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        NavigationSplitView {
+            SidebarView(store: store)
+                .navigationSplitViewColumnWidth(min: 220, ideal: 264, max: 360)
+        } detail: {
+            EditorView(store: store)
+        }
+        .frame(minWidth: 880, minHeight: 580)
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { store.flushPendingSave() }
+        }
+    }
+}
+
+// MARK: - 侧栏(搜索 / 标签 / 笔记列表)
+
+struct SidebarView: View {
+    @ObservedObject var store: NoteStore
+    @FocusState private var searchFocused: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("闪记")
+                    .font(.system(size: 16, weight: .bold))
+                Spacer()
+                Button {
+                    store.createNote()
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                }
+                .help("新建笔记 (⌘N)")
+                .keyboardShortcut("n", modifiers: .command)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                TextField("搜索笔记", text: $store.query)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .focused($searchFocused)
+                    .onExitCommand { store.query = "" }
+                if !store.query.isEmpty {
+                    Button {
+                        store.query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, 12)
+
+            // 隐藏按钮:⌘F 聚焦搜索
+            Button("搜索") { searchFocused = true }
+                .keyboardShortcut("f", modifiers: .command)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+
+            if !store.allTags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(store.allTags, id: \.tag) { item in
+                            Button {
+                                store.tagFilter = store.tagFilter == item.tag ? nil : item.tag
+                            } label: {
+                                Text("#\(item.tag)\(item.count > 1 ? " \(item.count)" : "")")
+                                    .font(.system(size: 11))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        Capsule().fill(store.tagFilter == item.tag
+                                                       ? Color.accentColor.opacity(0.22)
+                                                       : Color(nsColor: .controlBackgroundColor))
+                                    )
+                                    .overlay(
+                                        Capsule().strokeBorder(store.tagFilter == item.tag
+                                                               ? Color.accentColor
+                                                               : Color(nsColor: .separatorColor),
+                                                               lineWidth: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                }
+                .padding(.vertical, 8)
+            }
+
+            List(selection: Binding<String?>(
+                get: { store.selectedId },
+                set: { store.select($0) }
+            )) {
+                ForEach(store.visibleNotes) { note in
+                    NoteRow(note: note)
+                        .tag(note.id)
+                }
+            }
+            .listStyle(.sidebar)
+            .overlay {
+                if store.visibleNotes.isEmpty {
+                    Text(store.query.isEmpty && store.tagFilter == nil ? "还没有笔记" : "没有匹配的笔记")
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+    }
+}
+
+struct NoteRow: View {
+    let note: Note
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(note.title)
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+            HStack(spacing: 6) {
+                Text(note.preview)
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Text(formatListDate(note.updatedAt))
+                    .font(.system(size: 10))
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+// MARK: - 编辑区
+
+struct EditorView: View {
+    @ObservedObject var store: NoteStore
+    @FocusState private var editorFocused: Bool
+    @State private var showHistory = false
+    @State private var confirmDelete = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topBar
+            Divider()
+            editorArea
+            Divider()
+            statusBar
+        }
+        .navigationTitle(store.currentNote?.title ?? "闪记")
+        .sheet(isPresented: $showHistory) {
+            HistorySheet(store: store)
+        }
+        .confirmationDialog(
+            "删除「\(store.currentNote?.title ?? "")」?",
+            isPresented: $confirmDelete,
+            titleVisibility: .visible
+        ) {
+            Button("移到废纸篓", role: .destructive) { store.deleteSelected() }
+        } message: {
+            Text("可以在废纸篓里找回。")
+        }
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            if let tags = store.currentNote?.tags, !tags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(tags, id: \.self) { t in
+                            Text("#\(t)")
+                                .font(.system(size: 11))
+                                .foregroundColor(.accentColor)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                        }
+                    }
+                }
+            } else if store.currentNote != nil {
+                Text("正文里输入 #标签 可以归类")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+            Spacer()
+            Button {
+                showHistory = true
+            } label: {
+                Image(systemName: "clock.arrow.circlepath")
+            }
+            .help("历史版本")
+
+            Menu {
+                Button("在 Finder 中显示") {
+                    if let url = store.currentNote?.url {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                }
+                Button("导出 TXT 副本…") { exportTXT() }
+            } label: {
+                Image(systemName: "square.and.arrow.up")
+            }
+            .help("导出 / 显示文件")
+
+            Button {
+                confirmDelete = true
+            } label: {
+                Image(systemName: "trash")
+            }
+            .help("删除(移到废纸篓)")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(height: 42)
+    }
+
+    private var editorArea: some View {
+        ZStack(alignment: .topLeading) {
+            if store.currentNote != nil {
+                TextEditor(text: $store.draft)
+                    .font(.system(size: 16))
+                    .focused($editorFocused)
+                    .padding(.horizontal, 28)
+                    .padding(.top, 14)
+                    .onChange(of: store.draft) { _, _ in store.scheduleSave() }
+                if store.draft.isEmpty {
+                    Text("开始输入…\n第一行会作为标题,正文里写 #标签 可以归类")
+                        .font(.system(size: 16))
+                        .foregroundColor(.secondary.opacity(0.55))
+                        .padding(.horizontal, 32)
+                        .padding(.top, 18)
+                        .allowsHitTesting(false)
+                }
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "tray")
+                        .font(.system(size: 30))
+                        .foregroundColor(.secondary)
+                    Text("选择左侧笔记,或新建一条")
+                        .font(.system(size: 13))
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            if store.currentNote != nil {
+                DispatchQueue.main.async { editorFocused = true }
+            }
+        }
+        .background {
+            Button("保存") { store.flushPendingSave() }
+                .keyboardShortcut("s", modifiers: .command)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+            Button("新建") { store.createNote() }
+                .keyboardShortcut("n", modifiers: .command)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+        }
+    }
+
+    private var statusBar: some View {
+        HStack {
+            Text(store.saveStatus)
+            Spacer()
+            Text("\(store.draft.count) 字")
+        }
+        .font(.system(size: 11))
+        .foregroundColor(.secondary)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+    }
+
+    private func exportTXT() {
+        guard let note = store.currentNote else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = slug(note.title) + ".txt"
+        panel.allowedContentTypes = [.plainText]
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            try? store.draft.write(to: url, atomically: true, encoding: .utf8)
+            store.saveStatus = "已导出 \(clockString(Date()))"
+        }
+    }
+}
+
+// MARK: - 历史版本
+
+struct HistorySheet: View {
+    @ObservedObject var store: NoteStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var entries: [HistoryEntry] = []
+    @State private var pendingRestore: HistoryEntry?
+    @State private var showRestoreDialog = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("历史版本")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Button("完成") { dismiss() }
+            }
+            .padding(14)
+            Divider()
+            if entries.isEmpty {
+                Spacer()
+                Text("还没有快照。编辑内容时会自动保留,每条笔记最多 20 份。")
+                    .font(.system(size: 12))
+                    .foregroundColor(.secondary)
+                Spacer()
+            } else {
+                List(entries, id: \.date) { e in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(formatFullDate(e.date))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.accentColor)
+                            Spacer()
+                            Button("恢复此版本") {
+                                pendingRestore = e
+                                showRestoreDialog = true
+                            }
+                            .font(.system(size: 11))
+                        }
+                        Text(firstNonEmptyLine(e.content).isEmpty ? "(空)" : firstNonEmptyLine(e.content))
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+        .frame(width: 460, height: 460)
+        .onAppear {
+            if let id = store.selectedId { entries = store.historyEntries(id: id) }
+        }
+        .confirmationDialog(
+            "恢复到此版本?",
+            isPresented: $showRestoreDialog,
+            titleVisibility: .visible
+        ) {
+            Button("恢复") { performRestore() }
+        } message: {
+            Text("当前内容会先自动存为一版。")
+        }
+    }
+
+    private func performRestore() {
+        if let e = pendingRestore { store.restore(e) }
+        pendingRestore = nil
+        dismiss()
+    }
+}

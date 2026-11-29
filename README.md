@@ -1,0 +1,57 @@
+<p align="center"><img src="packaging/icon-1024.png" width="128" alt="闪记图标"></p>
+
+# 闪记 Shanji — 极简本地记事本(macOS 原生)
+
+「最快从打开到输入」的中文记事本。无账号、无数据库、不联网:
+**每条笔记就是你文件夹里的一个 .md 文件**,数据完全属于你。
+
+> CI:推送到 main 会自动跑逻辑测试并构建 .app(见 `.github/workflows/ci.yml`)。
+
+## 运行
+
+```bash
+./build.sh          # 编译到 build/闪记.app
+open build/闪记.app
+```
+
+首次启动 macOS 会询问访问「文稿」文件夹的权限,点允许即可。
+
+## 数据在哪
+
+- 笔记:`~/Documents/闪记/*.md`(纯 Markdown 文件,任何编辑器都能打开)
+- 版本快照:`~/Documents/闪记/.history/<笔记名>/`(每条最多 20 份)
+- 想换位置?启动前设置环境变量 `SHANJI_DIR=/path/to/dir`
+
+## 功能(对应竞品调研的 MVP 清单)
+
+- 打开即写,400ms 自动保存,零配置
+- ⌘F 全文搜索(标题 + 正文)
+- `#标签` 扁平归类:正文即时解析,侧栏过滤,编辑器顶部显示当前笔记标签
+- 版本快照:小改动 5 分钟一份,大改动实时一份,可一键恢复(恢复前当前内容自动存档)
+- 删除 = 移到废纸篓(可找回)
+- 导出:文件本身就是 Markdown;菜单可导出 TXT 副本 / 在 Finder 中显示
+- 深浅色跟随系统
+- 新建笔记首次输入标题后,文件自动按标题命名
+
+## 快捷键
+
+| 按键 | 作用 |
+|---|---|
+| ⌘N | 新建笔记(已有空笔记会复用,不堆积) |
+| ⌘F | 聚焦搜索框 |
+| ⌘S | 立即保存 |
+| Esc | 在搜索框内清除搜索 |
+
+## 设计取舍(为什么没有 XX)
+
+- 不做文件夹层级 → 标签 + 搜索足够(Keep / Simplenote / Bear / flomo 的一致选择)
+- 不做富文本工具栏 → 纯文本 + Markdown 快捷输入
+- 不做协作 / 数据库 / AI → 第一阶段明确不做(见 `docs/竞品调研-行业Top5.md` 第六节)
+
+## 图标再生成
+
+```bash
+swiftc -O packaging/make-icon.swift -o /tmp/make-icon
+/tmp/make-icon packaging/optimus-base.png packaging/icon-1024.png
+# 然后按 packaging/AppIcon.iconset 的尺寸表重新 sips + iconutil 生成 AppIcon.icns
+```

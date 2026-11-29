@@ -1,0 +1,8 @@
+#!/bin/bash
+# 编译并运行数据层逻辑测试
+set -euo pipefail
+cd "$(dirname "$0")"
+
+mkdir -p build-test
+swiftc -swift-version 5 Lib.swift test.swift -o build-test/run-tests
+./build-test/run-tests
