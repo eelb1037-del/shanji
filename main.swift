@@ -33,8 +33,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+// 顶部约 52pt 是系统给隐藏工具栏保留的热区:hosting 视图对其中的纯 SwiftUI 控件
+// (按钮/菜单)拒绝命中,点击会落空;AppKit 子视图不受影响(搜索框可证)。
+// 因此给落在热区里的交互控件叠一层透明 NSView 捕获点击、直接执行动作,
+// 视觉仍是 SwiftUI 控件。移出热区的控件不要加这层。
+struct TopBandClickCatcher: NSViewRepresentable {
+    var toolTip: String = ""
+    var action: () -> Void
+
+    func makeNSView(context: Context) -> NSView { Catcher() }
+    func updateNSView(_ v: NSView, context: Context) {
+        (v as? Catcher)?.action = action
+        (v as? Catcher)?.toolTip = toolTip
+    }
+
+    final class Catcher: NSView {
+        var action: () -> Void = {}
+        override func hitTest(_ point: NSPoint) -> NSView? { bounds.contains(point) ? self : nil }
+        override func mouseDown(with event: NSEvent) { action() }
+    }
+}
+
+// Menu 的程序化弹出(供热区捕获器触发)
+final class ClosureMenuTarget: NSObject {
+    private let handler: () -> Void
+    init(handler: @escaping () -> Void) { self.handler = handler }
+    @objc func fire() { handler() }
+}
+
 // 隐藏标题栏后系统不再提供拖动条:让空白背景可拖动窗口
-// (等效 md-reader 的 -webkit-app-region: drag;文字/按钮等可交互区域不受影响)
+// (等效 md-reader 的 -webkit-app-region: drag;可交互区域不受影响)
 struct WindowChrome: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let v = NSView()
@@ -84,23 +112,13 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // 顶部拖动条(高 38):红绿灯悬浮于左(系统默认位置),标题居中、新建按钮靠右,
-            // 对应 md-reader 的 34px 自绘标题条;条内空白可拖动窗口
+            // 顶部条:红绿灯悬浮于左,标题居中(纯装饰)。
+            // 注:此条位于系统标题栏热区内,纯 SwiftUI 控件收不到点击
+            // (侧栏玻璃面板尤甚),交互控件一律放编辑区顶栏。
             ZStack {
                 Text("闪记")
                     .font(.system(size: 15, weight: .bold))
-                HStack {
-                    Spacer()
-                    Button {
-                        store.createNote()
-                    } label: {
-                        Image(systemName: "square.and.pencil")
-                    }
-                    .help("新建笔记 (⌘N)")
-                    .keyboardShortcut("n", modifiers: .command)
-                }
             }
-            .padding(.horizontal, 14)
             .frame(height: 38)
 
             HStack(spacing: 6) {
@@ -121,6 +139,7 @@ struct SidebarView: View {
                             .foregroundColor(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .overlay(TopBandClickCatcher { store.query = "" })
                 }
             }
             .padding(.horizontal, 10)
@@ -266,12 +285,23 @@ struct EditorView: View {
                     .foregroundColor(.secondary)
             }
             Spacer()
+            // 新建按钮放编辑区顶栏(系统标题栏热区之外,经 AppKit 捕获层可点击)
+            Button {
+                store.createNote()
+            } label: {
+                Image(systemName: "square.and.pencil")
+            }
+            .help("新建笔记 (⌘N)")
+            .keyboardShortcut("n", modifiers: .command)
+            .overlay(TopBandClickCatcher(toolTip: "新建笔记 (⌘N)") { store.createNote() })
+
             Button {
                 showHistory = true
             } label: {
                 Image(systemName: "clock.arrow.circlepath")
             }
             .help("历史版本")
+            .overlay(TopBandClickCatcher(toolTip: "历史版本") { showHistory = true })
 
             Menu {
                 Button("在 Finder 中显示") {
@@ -284,6 +314,7 @@ struct EditorView: View {
                 Image(systemName: "square.and.arrow.up")
             }
             .help("导出 / 显示文件")
+            .overlay(TopBandClickCatcher(toolTip: "导出 / 显示文件") { presentExportMenu() })
 
             Button {
                 confirmDelete = true
@@ -291,6 +322,7 @@ struct EditorView: View {
                 Image(systemName: "trash")
             }
             .help("删除(移到废纸篓)")
+            .overlay(TopBandClickCatcher(toolTip: "删除(移到废纸篓)") { confirmDelete = true })
         }
         .padding(.horizontal, 14)
         .padding(.top, 12)
@@ -355,6 +387,25 @@ struct EditorView: View {
         .foregroundColor(.secondary)
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
+    }
+
+    private func presentExportMenu() {
+        // 顶部热区内 Menu 收不到点击,由捕获层调用,这里程序化弹出
+        let menu = NSMenu()
+        let showTarget = ClosureMenuTarget {
+            if let url = store.currentNote?.url {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+        }
+        let exportTarget = ClosureMenuTarget { exportTXT() }
+        let item1 = NSMenuItem(title: "在 Finder 中显示", action: #selector(ClosureMenuTarget.fire), keyEquivalent: "")
+        item1.target = showTarget
+        let item2 = NSMenuItem(title: "导出 TXT 副本…", action: #selector(ClosureMenuTarget.fire), keyEquivalent: "")
+        item2.target = exportTarget
+        menu.addItem(item1)
+        menu.addItem(item2)
+        // popUp 同步跟踪,期间局部 target 不会被释放
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
 
     private func exportTXT() {
