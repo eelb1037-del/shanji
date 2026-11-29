@@ -157,12 +157,15 @@ final class ClosureMenuTarget: NSObject {
 }
 
 /// 侧栏顶条捕获器:单击拖动窗口,双击切换全屏(macOS 标题栏惯例)。
-/// 插在窗口框架层、系统标题栏容器之下(红绿灯优先),只覆盖侧栏条宽度——
-/// 编辑区顶栏有按钮,不能盖;宽度跟随侧栏分栏。
+/// 放在窗口框架层最上(否则标题栏容器会把顶条点击吃掉);
+/// 红绿灯区域(x<80)放行给系统标题栏容器;宽度跟随侧栏分栏。
 final class TitlebarStripCatcher: NSView {
     weak var widthTracker: NSView?
 
-    override func hitTest(_ point: NSPoint) -> NSView? { bounds.contains(point) ? self : nil }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard bounds.contains(point), point.x >= 80 else { return nil }   // 红绿灯区放行
+        return self
+    }
 
     override func mouseDown(with event: NSEvent) {
         if event.clickCount >= 2 {
@@ -218,13 +221,7 @@ private func installTitlebarStripCatcher(_ w: NSWindow) {
     let stripWidth = wrapper?.frame.width ?? 264
     catcher.frame = NSRect(x: 0, y: w.frame.height - 38, width: stripWidth, height: 38)
     catcher.autoresizingMask = [.minYMargin]   // 贴顶;宽度由 layout() 跟随侧栏
-    // 插到系统标题栏容器之下:红绿灯的点击优先
-    let titlebar = frameView.subviews.first { String(describing: type(of: $0)).contains("Titlebar") }
-    if let tb = titlebar {
-        frameView.addSubview(catcher, positioned: .below, relativeTo: tb)
-    } else {
-        frameView.addSubview(catcher)
-    }
+    frameView.addSubview(catcher)              // 最上层:标题栏容器会吞顶条点击,必须在它之上
 }
 
 // MARK: - 编辑区主题(参考 Bear / Typora 的暖纸排版)
@@ -511,10 +508,10 @@ struct EditorView: View {
                         }
                     }
                 }
-            } else if store.currentNote != nil {
-                Text("正文里输入 #标签 可以归类")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
+            } else if let note = store.currentNote {
+                Text("更新于 \(relativeDate(note.updatedAt)) · \(note.charCount) 字")
+                    .font(.system(size: 11, design: .rounded))
+                    .foregroundColor(.secondary.opacity(0.8))
             }
             Spacer()
             // 编辑区顶栏按钮。注意:顶部 ~52pt 是系统命中死区,
