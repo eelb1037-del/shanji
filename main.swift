@@ -167,13 +167,27 @@ final class TitlebarStripCatcher: NSView {
         return self
     }
 
+    private var pendingDrag = false
+
     override func mouseDown(with event: NSEvent) {
         if event.clickCount >= 2 {
             window?.toggleFullScreen(nil)
+            pendingDrag = false
         } else {
-            window?.performDrag(with: event)   // 单击拖动,松开即止
+            // 不能在 mouseDown 里直接 performDrag:它会进入拖动跟踪循环,
+            // 把双击的第二击也吞掉;等第一次 mouseDragged 再开始拖动
+            pendingDrag = true
         }
     }
+
+    override func mouseDragged(with event: NSEvent) {
+        if pendingDrag {
+            pendingDrag = false
+            window?.performDrag(with: event)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) { pendingDrag = false }
 
     override func layout() {
         super.layout()

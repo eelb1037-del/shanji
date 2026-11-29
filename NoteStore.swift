@@ -580,3 +580,4 @@ final class NoteStore: ObservableObject {
         loadAll()
     }
 }
+
