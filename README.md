@@ -58,6 +58,14 @@ open build/闪记.app
 - 不做富文本工具栏 → 纯文本 + Markdown 快捷输入
 - 不做协作 / 数据库 / AI → 第一阶段明确不做(见 `docs/竞品调研-行业Top5.md` 第六节)
 
+## 发版
+
+```bash
+./release.sh vX.Y.Z   # 测试 → 构建 → zip → tag → push → GitHub Release(挂 .app)
+```
+
+说明:`--generate-notes` 自动按提交生成更新说明;zip 命名 `Shanji-vX.Y.Z-macOS.zip`。
+
 ## 图标再生成
 
 ```bash
