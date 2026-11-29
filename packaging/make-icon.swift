@@ -1,9 +1,8 @@
-// make-icon.swift — 闪记图标:擎天柱八角装甲(与 mdreader 同源八角透明版)+ S + 钢笔徽章
-// 用法: make-icon [base.png] [out.png]
-// 底图必须用 optimus-base.png(八角装甲 + 白描边 + 四角透明):macOS 对 Dock 砖块的
-// 玻璃底板判定取决于 128px(ic07)图稿的形状——满铺方形的图稿会被套白色玻璃底板,
-// 只有"已成形"的八角透明图稿才按原样渲染(与 md-reader Dock 观感一致)。
-// mdreader-icns-512.png(icns 里提取的满铺方形)只能留档,不能当底图。
+// make-icon.swift —【已退役】旧八角徽章生成流程(optimus-base 底图 + S 徽章)
+// 现行方案:用户提供的成品图 packaging/icon-source.png →
+//   packaging/icon-1024.png(圆角蒙版+缩放)、AppIcon3.icns(make-icns)、DockIcon-512.png(sips)
+// 保留本脚本仅为历史参考;运行步骤见各资产生成命令(纯 python/sips,无需编译)。
+// 用法(留档): make-icon <base.png> <out.png>
 import CoreGraphics
 import Foundation
 import ImageIO

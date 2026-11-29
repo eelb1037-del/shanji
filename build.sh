@@ -15,8 +15,6 @@ SDK_FLAG=""
 
 # 注:显式 -target/-platform_version 压低 LC_BUILD_VERSION(minos 14.0 / sdk 26.5)。
 # 不指定时 swiftc 会把宿主版本(27.x)写进二进制,旧系统兼容性和语义上都更稳妥。
-# (注意:这只是构建卫生,Dock 图标玻璃底板的开关不在二进制版本——
-# 在 icns 的 ic07 图稿形状,见 packaging/make-icon.swift 头注。)
 # minos 最低 14.0:toolbar(removing:) 的要求。
 swiftc -O -swift-version 5 -parse-as-library \
   -target arm64-apple-macos14.0 \
@@ -24,9 +22,9 @@ swiftc -O -swift-version 5 -parse-as-library \
   $SDK_FLAG Lib.swift main.swift -o "$APP/Contents/MacOS/Shanji"
 cp Info.plist "$APP/Contents/Info.plist"
 mkdir -p "$APP/Contents/Resources"
-cp packaging/AppIcon2.icns "$APP/Contents/Resources/AppIcon2.icns"
+cp packaging/AppIcon3.icns "$APP/Contents/Resources/AppIcon3.icns"
 # 运行时程序坞图标(见 main.swift AppDelegate):旧式 icns 会被系统加玻璃底板,
-# 与 md-reader 的 app.dock.setIcon 同机制,用 PNG 保证运行中砖块为原始细边框八角
+# 与 md-reader 的 app.dock.setIcon 同机制,用 PNG 保证运行中砖块为原始图稿
 cp packaging/DockIcon-512.png "$APP/Contents/Resources/DockIcon-512.png"
 # 注:显式指定 designated requirement(按 Bundle ID 匹配,而非默认的 cdhash)。
 # ad-hoc 签名默认每次构建 cdhash 都变,TCC 会把新构建当作另一个 App,
