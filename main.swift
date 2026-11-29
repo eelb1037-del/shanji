@@ -12,7 +12,27 @@ struct ShanjiApp: App {
             ContentView()
         }
         .defaultSize(width: 1060, height: 680)
+        // 与 md-reader 一致:无系统标题栏(等效 Electron 的 titleBarStyle: 'hiddenInset'),
+        // 红绿灯悬浮在侧栏顶部拖动条上,窗口整体观感变薄
+        .windowStyle(.hiddenTitleBar)
     }
+}
+
+// 隐藏标题栏后系统不再提供拖动条:让空白背景可拖动窗口
+// (等效 md-reader 的 -webkit-app-region: drag;文字/按钮等可交互区域不受影响)
+struct WindowChrome: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView()
+        DispatchQueue.main.async {
+            guard let w = v.window else { return }
+            w.titlebarAppearsTransparent = true
+            w.isMovableByWindowBackground = true
+            // macOS 26 会给有标题的无边框窗口在底部渲染浮动标题徽章,清掉
+            w.title = ""
+        }
+        return v
+    }
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
 // MARK: - 根布局
@@ -24,11 +44,17 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView {
             SidebarView(store: store)
+                // ignoresSafeArea 必须加在各列内容上:加在 NavigationSplitView 外面会被吞掉,
+                // 内容会被隐藏标题栏的 ~36pt 安全区压下,红绿灯和「闪记」条之间留出空带
+                .ignoresSafeArea(edges: .top)
+                .toolbar(removing: .sidebarToggle)
                 .navigationSplitViewColumnWidth(min: 220, ideal: 264, max: 360)
         } detail: {
             EditorView(store: store)
+                .ignoresSafeArea(edges: .top)
         }
         .frame(minWidth: 880, minHeight: 580)
+        .background(WindowChrome())
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { store.flushPendingSave() }
         }
@@ -43,21 +69,24 @@ struct SidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            // 顶部拖动条(高 38):红绿灯悬浮于左(系统默认位置),标题居中、新建按钮靠右,
+            // 对应 md-reader 的 34px 自绘标题条;条内空白可拖动窗口
+            ZStack {
                 Text("闪记")
-                    .font(.system(size: 16, weight: .bold))
-                Spacer()
-                Button {
-                    store.createNote()
-                } label: {
-                    Image(systemName: "square.and.pencil")
+                    .font(.system(size: 15, weight: .bold))
+                HStack {
+                    Spacer()
+                    Button {
+                        store.createNote()
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                    }
+                    .help("新建笔记 (⌘N)")
+                    .keyboardShortcut("n", modifiers: .command)
                 }
-                .help("新建笔记 (⌘N)")
-                .keyboardShortcut("n", modifiers: .command)
             }
             .padding(.horizontal, 14)
-            .padding(.top, 12)
-            .padding(.bottom, 8)
+            .frame(height: 38)
 
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
@@ -186,7 +215,7 @@ struct EditorView: View {
             Divider()
             statusBar
         }
-        .navigationTitle(store.currentNote?.title ?? "闪记")
+        // 无标题栏(navigationTitle 会生成隐式窗口工具栏,把内容压下 ~52pt,故去掉)
         .sheet(isPresented: $showHistory) {
             HistorySheet(store: store)
         }
@@ -249,8 +278,9 @@ struct EditorView: View {
             .help("删除(移到废纸篓)")
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .frame(height: 42)
+        .padding(.top, 12)
+        .padding(.bottom, 8)
+        .frame(height: 46)
     }
 
     private var editorArea: some View {

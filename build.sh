@@ -17,6 +17,9 @@ swiftc -O -swift-version 5 -parse-as-library $SDK_FLAG Lib.swift main.swift -o "
 cp Info.plist "$APP/Contents/Info.plist"
 mkdir -p "$APP/Contents/Resources"
 cp packaging/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-codesign --force --sign - "$APP"
+# 注:显式指定 designated requirement(按 Bundle ID 匹配,而非默认的 cdhash)。
+# ad-hoc 签名默认每次构建 cdhash 都变,TCC 会把新构建当作另一个 App,
+# 文稿夹访问授权每次都要重弹;固定 DR 后授权一次即永久生效。
+codesign --force --sign - --requirements '=designated => identifier "com.shanji.app"' "$APP"
 
 echo "✅ 构建完成:$(pwd)/$APP"
