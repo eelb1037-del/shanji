@@ -71,6 +71,32 @@ struct RunTests {
         check(store2.notes.count == before - 1 && store2.selectedId != nil,
               "删除后自动选中")
 
+        // 7) 置顶:切换 / 排序 / 持久化(置顶 id 跟随文件改名)
+        store2.createNote()
+        store2.draft = "待办事项 #todo\n买牛奶"
+        store2.saveNow(id: store2.selectedId!)
+        let todoId = store2.notes[0].id                       // 最新修改的
+        let welcomeId = store2.notes[1].id                    // 旧的
+        store2.togglePin(welcomeId)
+        check(store2.isPinned(welcomeId) && store2.notes[0].id == welcomeId,
+              "置顶排序:置顶条目越到最前")
+        let store3 = NoteStore(directory: dir)
+        check(store3.isPinned(welcomeId), "置顶持久化(重启恢复)")
+        store3.togglePin(welcomeId)
+        check(!store3.isPinned(welcomeId), "取消置顶")
+
+        // 8) flomo 式随机回顾:跳到另一条
+        let cur = store3.selectedId!
+        let picked = store3.reviewRandom()
+        check(picked != nil && picked != cur, "随机回顾跳到另一条")
+
+        // 9) 全部备份:zip 生成且非空
+        let zipURL = dir.appendingPathComponent("backup-test.zip")
+        let zipped = store3.exportBackup(to: zipURL)
+        let size = (try? FileManager.default.attributesOfItem(atPath: zipURL.path))
+            .flatMap { $0[.size] as? Int } ?? 0
+        check(zipped && size > 0, "全部备份 ZIP 生成")
+
         print("✅ 全部 \(passed) 项测试通过")
     }
 }

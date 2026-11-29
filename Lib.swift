@@ -121,6 +121,7 @@ final class NoteStore: ObservableObject {
     private let historyFolder: URL
     private var contentCache: [String: String] = [:]
     private var saveTask: Task<Void, Never>?
+    private var pinnedIds: Set<String> = []
 
     static let maxVersions = 20
     private static let snapshotInterval: TimeInterval = 300   // 小改动 5 分钟一份
@@ -139,6 +140,7 @@ final class NoteStore: ObservableObject {
         historyFolder = folder.appendingPathComponent(".history", isDirectory: true)
         try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
         try? fm.createDirectory(at: historyFolder, withIntermediateDirectories: true)
+        loadPins()
         loadAll()
         seedWelcomeIfNeeded()
         let saved = UserDefaults.standard.string(forKey: "shanji.lastSelected")
@@ -146,6 +148,65 @@ final class NoteStore: ObservableObject {
             select(s)
         } else {
             select(notes.first?.id)
+        }
+    }
+
+    // MARK: 置顶(.pins.json 与笔记同目录,纯文本可迁出)
+
+    private var pinsURL: URL { folder.appendingPathComponent(".pins.json") }
+
+    private func loadPins() {
+        if let data = try? Data(contentsOf: pinsURL),
+           let arr = try? JSONDecoder().decode([String].self, from: data) {
+            pinnedIds = Set(arr)
+        }
+    }
+
+    private func savePins() {
+        let arr = Array(pinnedIds).sorted()
+        if let data = try? JSONEncoder().encode(arr) {
+            try? data.write(to: pinsURL)
+        }
+    }
+
+    func isPinned(_ id: String) -> Bool { pinnedIds.contains(id) }
+
+    func togglePin(_ id: String) {
+        if pinnedIds.contains(id) { pinnedIds.remove(id) } else { pinnedIds.insert(id) }
+        savePins()
+        sortNotes()
+    }
+
+    var pinnedVisibleNotes: [Note] { visibleNotes.filter { pinnedIds.contains($0.id) } }
+    var unpinnedVisibleNotes: [Note] { visibleNotes.filter { !pinnedIds.contains($0.id) } }
+
+    /// flomo 式随机回顾:跳到另一条随机笔记(只有一条时选它自己)
+    @discardableResult
+    func reviewRandom() -> String? {
+        let pool = notes.filter { $0.id != selectedId }
+        guard let pick = pool.randomElement() ?? notes.first else { return nil }
+        select(pick.id)
+        return pick.id
+    }
+
+    /// 全部备份:把整个笔记目录(含 .pins.json 与 .history)打成 zip
+    @discardableResult
+    func exportBackup(to destination: URL) -> Bool {
+        let fm = FileManager.default
+        try? fm.removeItem(at: destination)
+        let zip = Process()
+        zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        zip.arguments = ["-r", "-q", destination.path, "."]
+        zip.currentDirectoryURL = folder
+        do {
+            try zip.run()
+            zip.waitUntilExit()
+            guard zip.terminationStatus == 0 else { return false }
+            let size = (try? fm.attributesOfItem(atPath: destination.path))
+                .flatMap { $0[.size] as? Int } ?? 0
+            return size > 0
+        } catch {
+            return false
         }
     }
 
@@ -283,7 +344,12 @@ final class NoteStore: ObservableObject {
     }
 
     private func sortNotes() {
-        notes.sort { $0.updatedAt > $1.updatedAt }
+        // 置顶优先,组内按修改时间倒序
+        notes.sort { a, b in
+            let pa = pinnedIds.contains(a.id), pb = pinnedIds.contains(b.id)
+            if pa != pb { return pa }
+            return a.updatedAt > b.updatedAt
+        }
     }
 
     /// 内容首次有标题时,把「未命名」文件改成标题名;之后文件名保持稳定
@@ -308,6 +374,8 @@ final class NoteStore: ObservableObject {
         contentCache.removeValue(forKey: id)
         notes[idx].id = target
         notes[idx].url = url
+        // 置顶 id 跟随改名
+        if pinnedIds.remove(id) != nil { pinnedIds.insert(target); savePins() }
         if selectedId == id { selectedId = target }
         UserDefaults.standard.set(target, forKey: "shanji.lastSelected")
     }
@@ -374,6 +442,7 @@ final class NoteStore: ObservableObject {
         try? FileManager.default.removeItem(at: historyFolder.appendingPathComponent(id, isDirectory: true))
         contentCache.removeValue(forKey: id)
         notes.remove(at: idx)
+        if pinnedIds.remove(id) != nil { savePins() }
         selectedId = nil
         select(notes.first?.id)
     }

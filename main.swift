@@ -3,7 +3,14 @@
 
 import SwiftUI
 import AppKit
+import Carbon.HIToolbox
+import Combine
 import UniformTypeIdentifiers
+
+extension Notification.Name {
+    static let shanjiToggleWindow = Notification.Name("shanji.toggleWindow")
+    static let shanjiFocusEditor = Notification.Name("shanji.focusEditor")
+}
 
 @main
 struct ShanjiApp: App {
@@ -24,11 +31,80 @@ struct ShanjiApp: App {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    static weak var shared: AppDelegate?
+    weak var mainWindow: NSWindow?
+    private var statusItem: NSStatusItem?
+    private var hotKeyRef: EventHotKeyRef?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppDelegate.shared = self
         if let url = Bundle.main.url(forResource: "DockIcon-512", withExtension: "png"),
            let icon = NSImage(contentsOf: url) {
             icon.size = NSSize(width: 512, height: 512)
             NSApp.applicationIconImage = icon
+        }
+        setupStatusBar()
+        registerHotKey()
+        NotificationCenter.default.addObserver(forName: .shanjiToggleWindow, object: nil, queue: .main) { [weak self] _ in
+            self?.toggleMainWindow()
+        }
+    }
+
+    // 关窗后应用驻留菜单栏(速记入口),不随窗口退出
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    // Dock 图标点击时恢复窗口
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { showMainWindow() }
+        return true
+    }
+
+    // MARK: 菜单栏速记入口(flomo 式随手记)
+
+    private func setupStatusBar() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = item.button {
+            button.image = NSImage(systemSymbolName: "square.and.pencil", accessibilityDescription: "闪记速记")
+            button.target = self
+            button.action = #selector(statusClicked)
+            button.toolTip = "闪记速记 (⌥Space)"
+        }
+        statusItem = item
+    }
+
+    @objc private func statusClicked() { toggleMainWindow() }
+
+    func toggleMainWindow() {
+        guard let w = mainWindow else { return }
+        if w.isVisible && NSApp.keyWindow === w {
+            w.orderOut(nil)          // 已在前台 → 藏起来(速记完即走)
+        } else {
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            NotificationCenter.default.post(name: .shanjiFocusEditor, object: nil)
+        }
+    }
+
+    private func showMainWindow() {
+        guard let w = mainWindow else { return }
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: 全局热键 ⌥Space 呼出/隐藏(被输入法占用时退化为 ⌃⌥Space)
+
+    private func registerHotKey() {
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let callback: EventHandlerUPP = { _, _, _ in
+            NotificationCenter.default.post(name: .shanjiToggleWindow, object: nil)
+            return noErr
+        }
+        InstallEventHandler(GetApplicationEventTarget(), callback, 1, &spec, nil, nil)
+        var id = EventHotKeyID(signature: OSType(0x534A484B), id: 1) // 'SJHK'
+        var status = RegisterEventHotKey(UInt32(kVK_Space), UInt32(optionKey), id, GetApplicationEventTarget(), 0, &hotKeyRef)
+        if status != noErr {
+            id.id = 2
+            status = RegisterEventHotKey(UInt32(kVK_Space), UInt32(optionKey | controlKey), id, GetApplicationEventTarget(), 0, &hotKeyRef)
         }
     }
 }
@@ -68,6 +144,7 @@ struct WindowChrome: NSViewRepresentable {
         let v = NSView()
         DispatchQueue.main.async {
             guard let w = v.window else { return }
+            AppDelegate.shared?.mainWindow = w
             w.titlebarAppearsTransparent = true
             w.isMovableByWindowBackground = true
             // macOS 26 会给有标题的无边框窗口在底部渲染浮动标题徽章,清掉
@@ -193,18 +270,44 @@ struct SidebarView: View {
                 get: { store.selectedId },
                 set: { store.select($0) }
             )) {
-                ForEach(store.visibleNotes) { note in
-                    NoteRow(note: note)
-                        .tag(note.id)
+                let pinned = store.pinnedVisibleNotes
+                if !pinned.isEmpty {
+                    Section("置顶") {
+                        ForEach(pinned) { note in
+                            NoteRow(note: note, pinned: true)
+                                .tag(note.id)
+                                .contextMenu { rowMenu(note, pinned: true) }
+                        }
+                    }
+                }
+                Section {
+                    ForEach(store.unpinnedVisibleNotes) { note in
+                        NoteRow(note: note, pinned: false)
+                            .tag(note.id)
+                            .contextMenu { rowMenu(note, pinned: store.isPinned(note.id)) }
+                    }
                 }
             }
             .listStyle(.sidebar)
             .overlay {
                 if store.visibleNotes.isEmpty {
-                    Text(store.query.isEmpty && store.tagFilter == nil ? "还没有笔记" : "没有匹配的笔记")
+                    Text(store.query.isEmpty && store.tagFilter == nil ? "还没有笔记\n按 ⌘N 开始记录" : "没有匹配的笔记")
                         .font(.system(size: 12))
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(4)
                         .foregroundColor(.secondary)
                 }
+            }
+        }
+    }
+
+    private func rowMenu(_ note: Note, pinned: Bool) -> some View {
+        Group {
+            Button(pinned ? "取消置顶" : "置顶") { store.togglePin(note.id) }
+            Divider()
+            Button("移到废纸篓", role: .destructive) {
+                store.select(note.id)
+                store.deleteSelected()
             }
         }
     }
@@ -212,25 +315,49 @@ struct SidebarView: View {
 
 struct NoteRow: View {
     let note: Note
+    var pinned: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(note.title)
-                .font(.system(size: 13, weight: .semibold))
-                .lineLimit(1)
+            HStack(spacing: 4) {
+                if pinned {
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundColor(.accentColor)
+                }
+                Text(note.title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+            }
             HStack(spacing: 6) {
                 Text(note.preview)
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 0)
-                Text(formatListDate(note.updatedAt))
+                Text(relativeDate(note.updatedAt))
                     .font(.system(size: 10))
                     .foregroundColor(.secondary)
             }
         }
         .padding(.vertical, 2)
     }
+}
+
+/// 列表时间:今天给时刻,昨天/一周内给相对,更久给日期
+func relativeDate(_ date: Date) -> String {
+    let cal = Calendar.current
+    if cal.isDateInToday(date) {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f.string(from: date)
+    }
+    if cal.isDateInYesterday(date) { return "昨天" }
+    let days = (cal.dateComponents([.day], from: cal.startOfDay(for: date), to: cal.startOfDay(for: Date())).day ?? 0)
+    if days < 7 { return "\(days)天前" }
+    let f = DateFormatter()
+    f.dateFormat = "M月d日"
+    return f.string(from: date)
 }
 
 // MARK: - 编辑区
@@ -295,6 +422,16 @@ struct EditorView: View {
             .keyboardShortcut("n", modifiers: .command)
             .overlay(TopBandClickCatcher(toolTip: "新建笔记 (⌘N)") { store.createNote() })
 
+            // flomo 式随机回顾:跳到一条旧笔记
+            Button {
+                store.reviewRandom()
+            } label: {
+                Image(systemName: "sparkles")
+            }
+            .help("随机回顾 (⌘⌥R)")
+            .keyboardShortcut("r", modifiers: [.command, .option])
+            .overlay(TopBandClickCatcher(toolTip: "随机回顾 (⌘⌥R)") { store.reviewRandom() })
+
             Button {
                 showHistory = true
             } label: {
@@ -310,6 +447,8 @@ struct EditorView: View {
                     }
                 }
                 Button("导出 TXT 副本…") { exportTXT() }
+                Divider()
+                Button("全部备份(ZIP)…") { exportBackup() }
             } label: {
                 Image(systemName: "square.and.arrow.up")
             }
@@ -335,15 +474,17 @@ struct EditorView: View {
             if store.currentNote != nil {
                 TextEditor(text: $store.draft)
                     .font(.system(size: 16))
+                    .lineSpacing(7)              // Bear 式舒适行距
                     .focused($editorFocused)
-                    .padding(.horizontal, 28)
-                    .padding(.top, 14)
+                    .padding(.horizontal, 30)
+                    .padding(.top, 16)
                     .onChange(of: store.draft) { _, _ in store.scheduleSave() }
                 if store.draft.isEmpty {
                     Text("开始输入…\n第一行会作为标题,正文里写 #标签 可以归类")
                         .font(.system(size: 16))
                         .foregroundColor(.secondary.opacity(0.55))
-                        .padding(.horizontal, 32)
+                        .lineSpacing(7)
+                        .padding(.horizontal, 34)
                         .padding(.top, 18)
                         .allowsHitTesting(false)
                 }
@@ -364,6 +505,10 @@ struct EditorView: View {
             if store.currentNote != nil {
                 DispatchQueue.main.async { editorFocused = true }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .shanjiFocusEditor)) { _ in
+            // ⌥Space / 菜单栏呼出后,光标直接落到编辑区(速记零阻力)
+            DispatchQueue.main.async { editorFocused = true }
         }
         .background {
             Button("保存") { store.flushPendingSave() }
@@ -417,6 +562,18 @@ struct EditorView: View {
         if panel.runModal() == .OK, let url = panel.url {
             try? store.draft.write(to: url, atomically: true, encoding: .utf8)
             store.saveStatus = "已导出 \(clockString(Date()))"
+        }
+    }
+
+    private func exportBackup() {
+        let panel = NSSavePanel()
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        panel.nameFieldStringValue = "闪记备份-\(f.string(from: Date())).zip"
+        panel.allowedContentTypes = [.zip]
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            store.saveStatus = store.exportBackup(to: url) ? "已备份 \(clockString(Date()))" : "备份失败"
         }
     }
 }
