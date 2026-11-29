@@ -32,7 +32,9 @@ struct ShanjiApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static weak var shared: AppDelegate?
-    weak var mainWindow: NSWindow?
+    // 强引用:红绿灯「关闭窗口」时 SwiftUI 会释放窗口对象,
+    // weak 变 nil 后热键与菜单栏点击会静默失效;持有它以便随时唤回
+    var mainWindow: NSWindow?
     private var statusItem: NSStatusItem?
     private var hotKeyRef: EventHotKeyRef?
 
@@ -115,18 +117,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 // 视觉仍是 SwiftUI 控件。移出热区的控件不要加这层。
 struct TopBandClickCatcher: NSViewRepresentable {
     var toolTip: String = ""
+    var isEnabled: Bool = true
     var action: () -> Void
 
     func makeNSView(context: Context) -> NSView { Catcher() }
     func updateNSView(_ v: NSView, context: Context) {
-        (v as? Catcher)?.action = action
-        (v as? Catcher)?.toolTip = toolTip
+        guard let c = v as? Catcher else { return }
+        c.action = action
+        c.toolTip = toolTip
+        c.isEnabled = isEnabled
     }
 
     final class Catcher: NSView {
         var action: () -> Void = {}
-        override func hitTest(_ point: NSPoint) -> NSView? { bounds.contains(point) ? self : nil }
-        override func mouseDown(with event: NSEvent) { action() }
+        var isEnabled = true
+        private var pressing = false
+
+        // mouseUp 才触发且拖出取消,贴近平台按钮惯例
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            (isEnabled && bounds.contains(point)) ? self : nil
+        }
+        override func mouseDown(with event: NSEvent) { pressing = true }
+        override func mouseDragged(with event: NSEvent) {
+            pressing = bounds.contains(convert(event.locationInWindow, from: nil))
+        }
+        override func mouseUp(with event: NSEvent) {
+            let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+            if pressing && inside { action() }
+            pressing = false
+        }
     }
 }
 
@@ -176,7 +195,12 @@ struct ContentView: View {
         .frame(minWidth: 880, minHeight: 580)
         .background(WindowChrome())
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { store.flushPendingSave() }
+            if phase == .active {
+                // 切回前台:吸收外部编辑器对当前笔记的修改
+                store.syncExternalEdits()
+            } else {
+                store.flushPendingSave()
+            }
         }
     }
 }
@@ -188,7 +212,11 @@ struct SidebarView: View {
     @FocusState private var searchFocused: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
+        // 一次过滤,置顶/普通/空态共用(N5:避免每帧算三遍)
+        let visible = store.visibleNotes
+        let pinnedVisible = visible.filter { store.isPinned($0.id) }
+        let unpinnedVisible = visible.filter { !store.isPinned($0.id) }
+        return VStack(spacing: 0) {
             // 顶部条:红绿灯悬浮于左,标题居中(纯装饰)。
             // 注:此条位于系统标题栏热区内,纯 SwiftUI 控件收不到点击
             // (侧栏玻璃面板尤甚),交互控件一律放编辑区顶栏。
@@ -270,10 +298,9 @@ struct SidebarView: View {
                 get: { store.selectedId },
                 set: { store.select($0) }
             )) {
-                let pinned = store.pinnedVisibleNotes
-                if !pinned.isEmpty {
+                if !pinnedVisible.isEmpty {
                     Section("置顶") {
-                        ForEach(pinned) { note in
+                        ForEach(pinnedVisible) { note in
                             NoteRow(note: note, pinned: true)
                                 .tag(note.id)
                                 .contextMenu { rowMenu(note, pinned: true) }
@@ -281,7 +308,7 @@ struct SidebarView: View {
                     }
                 }
                 Section {
-                    ForEach(store.unpinnedVisibleNotes) { note in
+                    ForEach(unpinnedVisible) { note in
                         NoteRow(note: note, pinned: false)
                             .tag(note.id)
                             .contextMenu { rowMenu(note, pinned: store.isPinned(note.id)) }
@@ -290,7 +317,7 @@ struct SidebarView: View {
             }
             .listStyle(.sidebar)
             .overlay {
-                if store.visibleNotes.isEmpty {
+                if visible.isEmpty {
                     Text(store.query.isEmpty && store.tagFilter == nil ? "还没有笔记\n按 ⌘N 开始记录" : "没有匹配的笔记")
                         .font(.system(size: 12))
                         .multilineTextAlignment(.center)
@@ -344,20 +371,33 @@ struct NoteRow: View {
     }
 }
 
-/// 列表时间:今天给时刻,昨天/一周内给相对,更久给日期
+/// 列表时间:今天给时刻,昨天/一周内给相对,更久给日期(同年不带年份,跨年带)
+private let timeFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "HH:mm"
+    return f
+}()
+private let shortDateFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "M月d日"
+    return f
+}()
+private let fullDateFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy年M月d日"
+    return f
+}()
+
 func relativeDate(_ date: Date) -> String {
     let cal = Calendar.current
-    if cal.isDateInToday(date) {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        return f.string(from: date)
-    }
+    if cal.isDateInToday(date) { return timeFormatter.string(from: date) }
     if cal.isDateInYesterday(date) { return "昨天" }
     let days = (cal.dateComponents([.day], from: cal.startOfDay(for: date), to: cal.startOfDay(for: Date())).day ?? 0)
     if days < 7 { return "\(days)天前" }
-    let f = DateFormatter()
-    f.dateFormat = "M月d日"
-    return f.string(from: date)
+    if cal.component(.year, from: date) == cal.component(.year, from: Date()) {
+        return shortDateFormatter.string(from: date)
+    }
+    return fullDateFormatter.string(from: date)
 }
 
 // MARK: - 编辑区
@@ -412,7 +452,9 @@ struct EditorView: View {
                     .foregroundColor(.secondary)
             }
             Spacer()
-            // 新建按钮放编辑区顶栏(系统标题栏热区之外,经 AppKit 捕获层可点击)
+            // 编辑区顶栏按钮。注意:顶部 ~52pt 是系统命中死区,
+            // 纯 SwiftUI 控件收不到点击,故每个控件都叠 TopBandClickCatcher;
+            // 动作单一来源:导出菜单由 exportCommands 数组同时驱动 SwiftUI Menu 与 NSMenu。
             Button {
                 store.createNote()
             } label: {
@@ -420,7 +462,7 @@ struct EditorView: View {
             }
             .help("新建笔记 (⌘N)")
             .keyboardShortcut("n", modifiers: .command)
-            .overlay(TopBandClickCatcher(toolTip: "新建笔记 (⌘N)") { store.createNote() })
+            .overlay(TopBandClickCatcher(toolTip: "新建笔记 (⌘N)", isEnabled: store.currentNote != nil) { store.createNote() })
 
             // flomo 式随机回顾:跳到一条旧笔记
             Button {
@@ -438,22 +480,17 @@ struct EditorView: View {
                 Image(systemName: "clock.arrow.circlepath")
             }
             .help("历史版本")
-            .overlay(TopBandClickCatcher(toolTip: "历史版本") { showHistory = true })
+            .overlay(TopBandClickCatcher(toolTip: "历史版本", isEnabled: store.currentNote != nil) { showHistory = true })
 
             Menu {
-                Button("在 Finder 中显示") {
-                    if let url = store.currentNote?.url {
-                        NSWorkspace.shared.activateFileViewerSelecting([url])
-                    }
+                ForEach(exportCommands.indices, id: \.self) { i in
+                    Button(exportCommands[i].0) { exportCommands[i].1() }
                 }
-                Button("导出 TXT 副本…") { exportTXT() }
-                Divider()
-                Button("全部备份(ZIP)…") { exportBackup() }
             } label: {
                 Image(systemName: "square.and.arrow.up")
             }
             .help("导出 / 显示文件")
-            .overlay(TopBandClickCatcher(toolTip: "导出 / 显示文件") { presentExportMenu() })
+            .overlay(TopBandClickCatcher(toolTip: "导出 / 显示文件", isEnabled: store.currentNote != nil) { presentExportMenu() })
 
             Button {
                 confirmDelete = true
@@ -461,8 +498,9 @@ struct EditorView: View {
                 Image(systemName: "trash")
             }
             .help("删除(移到废纸篓)")
-            .overlay(TopBandClickCatcher(toolTip: "删除(移到废纸篓)") { confirmDelete = true })
+            .overlay(TopBandClickCatcher(toolTip: "删除(移到废纸篓)", isEnabled: store.currentNote != nil) { confirmDelete = true })
         }
+        .disabled(store.currentNote == nil)
         .padding(.horizontal, 14)
         .padding(.top, 12)
         .padding(.bottom, 8)
@@ -535,21 +573,18 @@ struct EditorView: View {
     }
 
     private func presentExportMenu() {
-        // 顶部热区内 Menu 收不到点击,由捕获层调用,这里程序化弹出
+        // 顶部热区内 SwiftUI Menu 收不到点击,由捕获层调用;
+        // 菜单项与 SwiftUI Menu 共用 exportCommands,单一来源
         let menu = NSMenu()
-        let showTarget = ClosureMenuTarget {
-            if let url = store.currentNote?.url {
-                NSWorkspace.shared.activateFileViewerSelecting([url])
-            }
+        var targets: [ClosureMenuTarget] = []
+        for (title, handler) in exportCommands {
+            let t = ClosureMenuTarget(handler: handler)
+            targets.append(t)
+            let item = NSMenuItem(title: title, action: #selector(ClosureMenuTarget.fire), keyEquivalent: "")
+            item.target = t
+            menu.addItem(item)
         }
-        let exportTarget = ClosureMenuTarget { exportTXT() }
-        let item1 = NSMenuItem(title: "在 Finder 中显示", action: #selector(ClosureMenuTarget.fire), keyEquivalent: "")
-        item1.target = showTarget
-        let item2 = NSMenuItem(title: "导出 TXT 副本…", action: #selector(ClosureMenuTarget.fire), keyEquivalent: "")
-        item2.target = exportTarget
-        menu.addItem(item1)
-        menu.addItem(item2)
-        // popUp 同步跟踪,期间局部 target 不会被释放
+        // popUp 同步跟踪,期间局部 targets 不会被释放
         menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
 
@@ -565,6 +600,14 @@ struct EditorView: View {
         }
     }
 
+    private var exportCommands: [(String, () -> Void)] {
+        [
+            ("在 Finder 中显示", { if let url = store.currentNote?.url { NSWorkspace.shared.activateFileViewerSelecting([url]) } }),
+            ("导出 TXT 副本…", { exportTXT() }),
+            ("全部备份(ZIP)…", { exportBackup() }),
+        ]
+    }
+
     private func exportBackup() {
         let panel = NSSavePanel()
         let f = DateFormatter()
@@ -573,7 +616,10 @@ struct EditorView: View {
         panel.allowedContentTypes = [.zip]
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
-            store.saveStatus = store.exportBackup(to: url) ? "已备份 \(clockString(Date()))" : "备份失败"
+            // 后台打包,完成后回主线程更新状态
+            store.exportBackup(to: url) { ok in
+                store.saveStatus = ok ? "已备份 \(clockString(Date()))" : "备份失败"
+            }
         }
     }
 }

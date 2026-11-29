@@ -28,6 +28,15 @@ echo "▶ 1/5 逻辑测试"
 echo "▶ 2/5 构建 .app"
 ./build.sh
 
+# 版本号与构建号写入打包产物的 Info.plist(不碰源文件,工作树保持干净)
+APP="build/闪记.app"
+PLIST="$APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VER#v}" "$PLIST"
+BUILD_NUM=$(git rev-list --count HEAD)
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$PLIST"
+# plist 变更后需重新签名
+codesign --force --sign - --requirements '=designated => identifier "com.shanji.app"' "$APP"
+
 echo "▶ 3/5 打包 zip"
 ZIP="build/Shanji-${VER}-macOS.zip"
 rm -f "$ZIP"
@@ -39,9 +48,11 @@ git push origin HEAD
 git push origin "$VER"
 
 echo "▶ 5/5 创建 GitHub Release(自动生成更新说明)"
+# tag 已在远端时(上一次 gh 失败重试)不再报错
 gh release create "$VER" "$ZIP" \
   --title "闪记 $VER" \
   --generate-notes \
+  --verify-tag \
   --latest
 
 echo "✅ 发版完成:$(gh release view "$VER" --json url --jq .url)"

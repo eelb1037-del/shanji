@@ -1,35 +1,54 @@
 // 闪记 — 逻辑测试(数据层,不依赖 UI)
+// 卫生:UserDefaults/废纸篓全部注入,不碰真实环境;失败累计汇报,不因单条中断
 
 import Foundation
 
 @main
 struct RunTests {
+    @MainActor
     static func main() {
         var passed = 0
+        var failures: [String] = []
         func check(_ cond: Bool, _ name: String) {
-            precondition(cond, "❌ \(name)")
-            passed += 1
-            print("  ✓ \(name)")
+            if cond {
+                passed += 1
+                print("  ✓ \(name)")
+            } else {
+                failures.append(name)
+                print("  ❌ \(name)")
+            }
         }
 
         print("运行闪记逻辑测试…")
+        let fm = FileManager.default
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("shanji-test-\(UUID().uuidString)", isDirectory: true)
+        let defaults = UserDefaults(suiteName: "shanji-test-\(UUID().uuidString)")!
 
         // 1) 纯文本工具
         check(extractTags(from: "记录 #工作 与 #生活,再来一个 #工作,以及 #todo-2") == ["工作", "生活", "todo-2"],
               "标签解析:中文/英文/去重")
-        check(extractTags(from: "C# 不是标签,井号后是空格也不算") == [],
-              "标签解析:误判排除")
+        check(extractTags(from: "C# 不是标签,井号后是空格也不算,https://a.com#section 也不是") == [],
+              "标签解析:误判排除(C#、空格、URL 锚点)")
+        check(extractTags(from: "颜色 #ffffff 不算标签,但 #真标签 算") == ["真标签"],
+              "标签解析:十六进制色值排除")
+        check(extractTags(from: "```\n#代码块里的标签\n```\n正文 #真标签") == ["真标签"],
+              "标签解析:跳过围栏代码块")
         check(firstNonEmptyLine("\n\n  会议纪要  \n正文") == "会议纪要",
               "标题取首行非空")
+        check(firstNonEmptyLine("abc\r\ndef") == "abc",
+              "CRLF 归一:标题不拿整篇")
         check(previewLine("标题\n\n  正文第一段 ") == "正文第一段",
               "预览取第二段")
         check(slug("会议/纪要: 下周?").contains("会议") && !slug("a/b").contains("/"),
               "文件名安全化")
+        check(slug(".config 备忘") == "config 备忘" && !slug(".x").hasPrefix("."),
+              "文件名安全化:去前导点")
+        check(slug("..") == "未命名", "文件名安全化:纯点回退")
 
         // 2) 新建与保存
-        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("shanji-test-\(UUID().uuidString)", isDirectory: true)
-        let store = NoteStore(directory: dir)
+        let store = NoteStore(directory: dir, defaults: defaults)
+        store.showsSaveFailureAlert = false
         check(store.notes.count == 1 && firstNonEmptyLine(store.draft) == "欢迎使用闪记",
               "首启种子笔记")
         store.createNote()
@@ -37,12 +56,13 @@ struct RunTests {
               "新建笔记")
         store.draft = "会议纪要 #工作\n下周三评审"
         store.saveNow(id: store.selectedId!)
-        let mdFiles = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
+        let mdFiles = ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.pathExtension == "md" }
         check(mdFiles.count == 2, "草稿已落盘")
 
         // 3) 重启加载 + 按标题命名
-        let store2 = NoteStore(directory: dir)
+        let store2 = NoteStore(directory: dir, defaults: defaults)
+        store2.showsSaveFailureAlert = false
         check(store2.notes.count == 2, "重启后加载")
         check(store2.notes.contains { $0.title == "会议纪要 #工作" && $0.tags == ["工作"] },
               "标题与标签恢复")
@@ -65,7 +85,8 @@ struct RunTests {
         check(history.count == 1 && history[0].content == "会议纪要 #工作\n下周三评审",
               "版本快照")
 
-        // 6) 删除(移到废纸篓)
+        // 6) 删除(注入式删除,不碰真实废纸篓)
+        store2.trashHandler = { url in try fm.removeItem(at: url) }
         let before = store2.notes.count
         store2.deleteSelected()
         check(store2.notes.count == before - 1 && store2.selectedId != nil,
@@ -80,7 +101,8 @@ struct RunTests {
         store2.togglePin(welcomeId)
         check(store2.isPinned(welcomeId) && store2.notes[0].id == welcomeId,
               "置顶排序:置顶条目越到最前")
-        let store3 = NoteStore(directory: dir)
+        let store3 = NoteStore(directory: dir, defaults: defaults)
+        store3.showsSaveFailureAlert = false
         check(store3.isPinned(welcomeId), "置顶持久化(重启恢复)")
         store3.togglePin(welcomeId)
         check(!store3.isPinned(welcomeId), "取消置顶")
@@ -92,11 +114,92 @@ struct RunTests {
 
         // 9) 全部备份:zip 生成且非空
         let zipURL = dir.appendingPathComponent("backup-test.zip")
-        let zipped = store3.exportBackup(to: zipURL)
-        let size = (try? FileManager.default.attributesOfItem(atPath: zipURL.path))
+        let zipped = store3.exportBackupSync(to: zipURL)
+        let size = (try? fm.attributesOfItem(atPath: zipURL.path))
             .flatMap { $0[.size] as? Int } ?? 0
         check(zipped && size > 0, "全部备份 ZIP 生成")
 
-        print("✅ 全部 \(passed) 项测试通过")
+        // 10) 回归:恢复版本前强制存档当前内容(#2)
+        store3.select(todoId)
+        store3.draft = "v1 初始"
+        store3.saveNow(id: todoId)
+        store3.draft = String(repeating: "v2 大改,", count: 120)   // 大改 → 快照 v1
+        store3.saveNow(id: todoId)
+        store3.draft = "v3 只改一个字"                              // 小改 → 不快照
+        store3.saveNow(id: todoId)
+        let beforeRestore = store3.historyEntries(id: todoId).count
+        store3.restore(store3.historyEntries(id: todoId)[0])        // 恢复 v1
+        let afterRestore = store3.historyEntries(id: todoId)
+        check(afterRestore.count == beforeRestore + 1,
+              "回归#2:恢复前强制存档(数量+1)")
+        check(afterRestore.contains { $0.content == "v3 只改一个字" },
+              "回归#2:v3 未丢失(进快照)")
+
+        // 11) 回归:点开头标题重启后可见(#5)
+        store3.createNote()
+        store3.draft = ".config 备忘\n藏起来的笔记"
+        store3.saveNow(id: store3.selectedId!)
+        let store4 = NoteStore(directory: dir, defaults: defaults)
+        store4.showsSaveFailureAlert = false
+        check(store4.notes.contains { $0.id.hasPrefix("config 备忘") },
+              "回归#5:点开头标题可见(已去前导点)")
+
+        // 12) 回归:标签过滤残留自动解除(#6)
+        store4.createNote()
+        store4.draft = "唯一的 #唯一标签x 笔记"
+        store4.saveNow(id: store4.selectedId!)
+        store4.tagFilter = "唯一标签x"
+        check(store4.visibleNotes.count == 1, "回归#6:过滤生效")
+        store4.trashHandler = { url in try fm.removeItem(at: url) }
+        store4.deleteSelected()
+        check(store4.tagFilter == nil, "回归#6:过滤源删光后自动解除")
+
+        // 13) 回归:切换笔记不再卡「保存中…」(#7)
+        store4.select(store4.notes.first!.id)
+        let statusAfterSelect = store4.saveStatus
+        store4.scheduleSave()
+        check(statusAfterSelect.hasPrefix("已打开") && store4.saveStatus == statusAfterSelect,
+              "回归#7:无改动不卡「保存中…」")
+
+        // 14) 回归:外部编辑被吸收而不被覆盖(#3)
+        let extId = store4.notes.first!.id
+        let extURL = dir.appendingPathComponent(extId + ".md")
+        try? "外部编辑器改的内容".write(to: extURL, atomically: true, encoding: .utf8)
+        store4.draft = store4.draft   // 不动草稿
+        store4.syncExternalEdits()
+        check(store4.draft == "外部编辑器改的内容",
+              "回归#3:外部编辑静默采用")
+        store4.draft = "我改了草稿"   // 本地有未保存编辑时不覆盖
+        try? "外部又改了".write(to: extURL, atomically: true, encoding: .utf8)
+        store4.syncExternalEdits()
+        check(store4.draft == "我改了草稿", "回归#3:本地有编辑时不覆盖")
+
+        // 15) 回归:写盘失败明示 + 恢复可写后重试成功(#1)
+        let rwId = store4.selectedId!
+        store4.draft = "基线内容"
+        store4.saveNow(id: rwId)
+        try? fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        store4.draft = "写不进去的内容"
+        store4.saveNow(id: rwId)
+        check(store4.saveStatus.hasPrefix("保存失败"), "回归#1:写失败明示(不再假装已保存)")
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        store4.saveNow(id: rwId)   // 下次键入/退出会自动重试,这里直接触发
+        check(store4.saveStatus.hasPrefix("已保存"), "回归#1:恢复可写后重试成功")
+
+        // 16) 回归:删除失败不丢数据(#4)
+        store4.trashHandler = { _ in throw NSError(domain: "test", code: 1) }
+        let delCount = store4.notes.count
+        store4.deleteSelected()
+        check(store4.notes.count == delCount && store4.saveStatus.hasPrefix("删除失败"),
+              "回归#4:废纸篓失败则不删除")
+
+        // 17) 汇报
+        if failures.isEmpty {
+            print("✅ 全部 \(passed) 项测试通过")
+        } else {
+            print("❌ \(failures.count) 项失败:")
+            for f in failures { print("   - \(f)") }
+            exit(1)
+        }
     }
 }

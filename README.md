@@ -34,14 +34,14 @@ open build/闪记.app
 
 ## 功能(对应竞品调研的 MVP 清单)
 
-- 打开即写,400ms 自动保存,零配置
+- 打开即写,350ms 自动保存,零配置
 - ⌘F 全文搜索(标题 + 正文)
 - `#标签` 扁平归类:正文即时解析,侧栏过滤,编辑器顶部显示当前笔记标签
-- 置顶笔记:右键置顶/取消,侧栏「置顶」分区置底(全部 Top5 都有,`.pins.json` 纯文本存储)
+- 置顶笔记:右键置顶/取消,侧栏「置顶」分区在前(全部 Top5 都有,`.pins.json` 纯文本存储)
 - 随机回顾(flomo 式):✨ 一键跳到旧笔记,唤醒写过就忘的内容
 - 菜单栏速记:菜单栏 ✏️ 或全局热键 ⌥Space 呼出/隐藏主窗口,呼出即聚焦编辑区;关窗后应用驻留菜单栏
-- 版本快照:小改动 5 分钟一份,大改动实时一份,可一键恢复(恢复前当前内容自动存档)
-- 删除 = 移到废纸篓(可找回)
+- 版本快照:小改动 5 分钟一份,大改动实时一份,可一键恢复(恢复前当前内容强制存档)
+- 删除 = 移到废纸篓(可找回);外部编辑器改动会自动吸收,不会被覆盖
 - 导出:文件本身就是 Markdown;菜单可导出 TXT 副本 / 全部备份 ZIP(含历史与置顶)/ 在 Finder 中显示
 - 深浅色跟随系统
 - 新建笔记首次输入标题后,文件自动按标题命名
@@ -71,10 +71,8 @@ open build/闪记.app
 
 说明:`--generate-notes` 自动按提交生成更新说明;zip 命名 `Shanji-vX.Y.Z-macOS.zip`。
 
-## 图标再生成
+## 图标(双状态)
 
-```bash
-swiftc -O packaging/make-icon.swift -o /tmp/make-icon
-/tmp/make-icon packaging/optimus-base.png packaging/icon-1024.png
-# 然后按 packaging/AppIcon.iconset 的尺寸表重新 sips + iconutil 生成 AppIcon.icns
-```
+- **运行中程序坞**:`DockIcon-512.png`(暗金版)——AppDelegate 启动时 `NSApp.applicationIconImage` 运行时设置(旧式 icns 会被 macOS 26+ 套玻璃底板,运行时 PNG 不受影响)
+- **退出/访达**:`AppIcon3.icns`(亮色版,旧式块集)
+- 再生成:源图 `packaging/icon-source.png`(运行态)/ `icon-quit-source.png`(退出态)→ 圆角蒙版 22.4% + 缩放 1024 → `make-icns` 组装旧式块集 + `sips` 出 512。改图后若 Dock 砖块不刷新,删除 `/var/folders/<user>/C/com.apple.dock.iconcache` 再 `killall Dock`。

@@ -19,7 +19,7 @@ SDK_FLAG=""
 swiftc -O -swift-version 5 -parse-as-library \
   -target arm64-apple-macos14.0 \
   -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker 26.5 \
-  $SDK_FLAG Lib.swift main.swift -o "$APP/Contents/MacOS/Shanji"
+  $SDK_FLAG NoteStore.swift main.swift -o "$APP/Contents/MacOS/Shanji"
 cp Info.plist "$APP/Contents/Info.plist"
 mkdir -p "$APP/Contents/Resources"
 cp packaging/AppIcon3.icns "$APP/Contents/Resources/AppIcon3.icns"
