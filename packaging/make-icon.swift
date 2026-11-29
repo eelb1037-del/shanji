@@ -1,8 +1,9 @@
-// make-icon.swift — 闪记图标:擎天柱八角装甲(与 mdreader App 图标同源满铺版)+ S + 钢笔徽章
-// 用法: make-icon <base.png> <out.png>
-// 底图 mdreader-icns-512.png = 从 MDReader.icns 提取的 512 满铺版(照片顶满八角、细描边),
-// 与 md-reader 在程序坞里的外观一致;本脚本盖掉原 M↓ 徽章,绘制 S + 对角钢笔。
-// (旧底图 optimus-base.png 为带白框展示版,留档不用。)
+// make-icon.swift — 闪记图标:擎天柱八角装甲(与 mdreader 同源八角透明版)+ S + 钢笔徽章
+// 用法: make-icon [base.png] [out.png]
+// 底图必须用 optimus-base.png(八角装甲 + 白描边 + 四角透明):macOS 对 Dock 砖块的
+// 玻璃底板判定取决于 128px(ic07)图稿的形状——满铺方形的图稿会被套白色玻璃底板,
+// 只有"已成形"的八角透明图稿才按原样渲染(与 md-reader Dock 观感一致)。
+// mdreader-icns-512.png(icns 里提取的满铺方形)只能留档,不能当底图。
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -10,7 +11,7 @@ import AppKit
 import UniformTypeIdentifiers
 
 let args = CommandLine.arguments
-let basePath = args.count > 1 ? args[1] : "packaging/mdreader-icns-512.png"
+let basePath = args.count > 1 ? args[1] : "packaging/optimus-base.png"
 let outPath = args.count > 2 ? args[2] : "packaging/icon-1024.png"
 
 let baseSrc = CGImageSourceCreateWithURL(URL(fileURLWithPath: basePath) as CFURL, nil)!
@@ -22,10 +23,9 @@ let ctx = CGContext(data: nil, width: Int(S), height: Int(S), bitsPerComponent: 
                     bytesPerRow: 0, space: cs,
                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
 ctx.clear(CGRect(x: 0, y: 0, width: S, height: S))
-// 先放大 1.28 倍铺满整个正方形:填满四角 → 图标不透明,
-// macOS 26 不再给透明区域套玻璃底板(与 mdreader Dock 观感一致)
-ctx.draw(base, in: CGRect(x: -S * 0.14, y: -S * 0.14, width: S * 1.28, height: S * 1.28))
-// 再按原尺寸叠加:八角照片 + 自带白色描边落在正确位置
+// 单次原尺寸绘制:八角照片 + 自带白色描边,四角保留透明。
+// (历史注:曾试过"放大铺满方形避免玻璃底板"与"压低二进制 SDK 版本",均无效;
+// 白底板的真正开关是 ic07 图稿形状——方形会被套底板,八角透明则原样渲染。)
 ctx.draw(base, in: CGRect(x: 0, y: 0, width: S, height: S))
 
 let dark = CGColor(srgbRed: 0.21, green: 0.23, blue: 0.25, alpha: 1)

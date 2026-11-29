@@ -7,6 +7,11 @@ import UniformTypeIdentifiers
 
 @main
 struct ShanjiApp: App {
+    // 运行时设置程序坞图标(与 md-reader 的 app.dock.setIcon 同机制):
+    // 旧式 icns 在 macOS 26+ 会被系统管线加玻璃底板,只有运行时设置的
+    // NSApplication.applicationIconImage 能按原始图稿渲染细边框八角。
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
     var body: some Scene {
         Window("闪记", id: "main") {
             ContentView()
@@ -15,6 +20,16 @@ struct ShanjiApp: App {
         // 与 md-reader 一致:无系统标题栏(等效 Electron 的 titleBarStyle: 'hiddenInset'),
         // 红绿灯悬浮在侧栏顶部拖动条上,窗口整体观感变薄
         .windowStyle(.hiddenTitleBar)
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if let url = Bundle.main.url(forResource: "DockIcon-512", withExtension: "png"),
+           let icon = NSImage(contentsOf: url) {
+            icon.size = NSSize(width: 512, height: 512)
+            NSApp.applicationIconImage = icon
+        }
     }
 }
 
