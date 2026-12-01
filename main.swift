@@ -32,6 +32,7 @@ struct ShanjiApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static weak var shared: AppDelegate?
+    weak var store: NoteStore?
     // 强引用:红绿灯「关闭窗口」时 SwiftUI 会释放窗口对象,
     // weak 变 nil 后热键与菜单栏点击会静默失效;持有它以便随时唤回
     var mainWindow: NSWindow?
@@ -54,6 +55,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // 关窗后应用驻留菜单栏(速记入口),不随窗口退出
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        store?.flushPendingSave() == false ? .terminateCancel : .terminateNow
+    }
 
     // Dock 图标点击时恢复窗口
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -198,11 +203,14 @@ final class TitlebarStripCatcher: NSView {
 // 隐藏标题栏后系统不再提供拖动条:让空白背景可拖动窗口
 // (等效 md-reader 的 -webkit-app-region: drag;可交互区域不受影响)
 struct WindowChrome: NSViewRepresentable {
+    let store: NoteStore
+
     func makeNSView(context: Context) -> NSView {
         let v = NSView()
         DispatchQueue.main.async {
             guard let w = v.window else { return }
             AppDelegate.shared?.mainWindow = w
+            AppDelegate.shared?.store = store
             w.titlebarAppearsTransparent = true
             w.isMovableByWindowBackground = true
             // macOS 26 会给有标题的无边框窗口在底部渲染浮动标题徽章,清掉
@@ -268,7 +276,7 @@ struct ContentView: View {
                 .ignoresSafeArea(edges: .top)
         }
         .frame(minWidth: 880, minHeight: 580)
-        .background(WindowChrome())
+        .background(WindowChrome(store: store))
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 // 切回前台:吸收外部编辑器对当前笔记的修改
@@ -371,7 +379,7 @@ struct SidebarView: View {
 
             List(selection: Binding<String?>(
                 get: { store.selectedId },
-                set: { store.select($0) }
+                set: { _ = store.select($0) }
             )) {
                 if !pinnedVisible.isEmpty {
                     Section("置顶") {
@@ -408,8 +416,7 @@ struct SidebarView: View {
             Button(pinned ? "取消置顶" : "置顶") { store.togglePin(note.id) }
             Divider()
             Button("移到废纸篓", role: .destructive) {
-                store.select(note.id)
-                store.deleteSelected()
+                if store.select(note.id) { store.deleteSelected() }
             }
         }
     }
@@ -532,13 +539,13 @@ struct EditorView: View {
             // 纯 SwiftUI 控件收不到点击,故每个控件都叠 TopBandClickCatcher;
             // 动作单一来源:导出菜单由 exportCommands 数组同时驱动 SwiftUI Menu 与 NSMenu。
             Button {
-                store.createNote()
+                createNote()
             } label: {
                 Image(systemName: "square.and.pencil")
             }
             .help("新建笔记 (⌘N)")
             .keyboardShortcut("n", modifiers: .command)
-            .overlay(TopBandClickCatcher(toolTip: "新建笔记 (⌘N)", isEnabled: store.currentNote != nil) { store.createNote() })
+            .overlay(TopBandClickCatcher(toolTip: "新建笔记 (⌘N)") { createNote() })
 
             // flomo 式随机回顾:跳到一条旧笔记
             Button {
@@ -548,7 +555,10 @@ struct EditorView: View {
             }
             .help("随机回顾 (⌘⌥R)")
             .keyboardShortcut("r", modifiers: [.command, .option])
-            .overlay(TopBandClickCatcher(toolTip: "随机回顾 (⌘⌥R)") { store.reviewRandom() })
+            .overlay(TopBandClickCatcher(toolTip: "随机回顾 (⌘⌥R)", isEnabled: store.currentNote != nil) {
+                store.reviewRandom()
+            })
+            .disabled(store.currentNote == nil)
 
             Button {
                 showHistory = true
@@ -556,7 +566,8 @@ struct EditorView: View {
                 Image(systemName: "clock.arrow.circlepath")
             }
             .help("历史版本")
-            .overlay(TopBandClickCatcher(toolTip: "历史版本", isEnabled: store.currentNote != nil) { showHistory = true })
+            .overlay(TopBandClickCatcher(toolTip: "历史版本", isEnabled: store.isCurrentNoteEditable) { showHistory = true })
+            .disabled(!store.isCurrentNoteEditable)
 
             Menu {
                 ForEach(exportCommands.indices, id: \.self) { i in
@@ -566,7 +577,7 @@ struct EditorView: View {
                 Image(systemName: "square.and.arrow.up")
             }
             .help("导出 / 显示文件")
-            .overlay(TopBandClickCatcher(toolTip: "导出 / 显示文件", isEnabled: store.currentNote != nil) { presentExportMenu() })
+            .overlay(TopBandClickCatcher(toolTip: "导出 / 显示文件") { presentExportMenu() })
 
             Button {
                 confirmDelete = true
@@ -575,12 +586,17 @@ struct EditorView: View {
             }
             .help("删除(移到废纸篓)")
             .overlay(TopBandClickCatcher(toolTip: "删除(移到废纸篓)", isEnabled: store.currentNote != nil) { confirmDelete = true })
+            .disabled(store.currentNote == nil)
         }
-        .disabled(store.currentNote == nil)
         .padding(.horizontal, 14)
         .padding(.top, 12)
         .padding(.bottom, 8)
         .frame(height: 46)
+    }
+
+    private func createNote() {
+        guard store.createNote() else { return }
+        DispatchQueue.main.async { editorFocused = true }
     }
 
     private var editorArea: some View {
@@ -591,10 +607,11 @@ struct EditorView: View {
                     .lineSpacing(7)                              // Bear 式舒适行距
                     .scrollContentBackground(.hidden)            // 露出暖纸主题底色
                     .focused($editorFocused)
+                    .disabled(!store.isCurrentNoteEditable)
                     .padding(.horizontal, 36)
                     .padding(.top, 18)
                     .onChange(of: store.draft) { _, _ in store.scheduleSave() }
-                if store.draft.isEmpty {
+                if store.draft.isEmpty && store.isCurrentNoteEditable {
                     Text("开始输入…\n第一行会作为标题,正文里写 #标签 可以归类")
                         .font(.system(size: 16, design: .rounded))
                         .foregroundColor(.secondary.opacity(0.55))
@@ -630,16 +647,18 @@ struct EditorView: View {
                 .keyboardShortcut("s", modifiers: .command)
                 .opacity(0)
                 .frame(width: 0, height: 0)
-            Button("新建") { store.createNote() }
-                .keyboardShortcut("n", modifiers: .command)
-                .opacity(0)
-                .frame(width: 0, height: 0)
         }
     }
 
     private var statusBar: some View {
         HStack {
             Text(store.saveStatus)
+                .lineLimit(1)
+                .help(store.saveStatus)
+            if store.canSaveDraftCopy {
+                Button("另存草稿") { store.saveDraftCopy() }
+                    .buttonStyle(.link)
+            }
             Spacer()
             Text("\(store.draft.count) 字")
         }
@@ -666,23 +685,29 @@ struct EditorView: View {
     }
 
     private func exportTXT() {
-        guard let note = store.currentNote else { return }
+        guard let note = store.currentNote, store.isCurrentNoteEditable else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = slug(note.title) + ".txt"
         panel.allowedContentTypes = [.plainText]
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
-            try? store.draft.write(to: url, atomically: true, encoding: .utf8)
-            store.saveStatus = "已导出 \(clockString(Date()))"
+            do {
+                try store.draft.write(to: url, atomically: true, encoding: .utf8)
+                store.saveStatus = "已导出 \(clockString(Date()))"
+            } catch {
+                store.saveStatus = "导出失败：\(error.localizedDescription)"
+            }
         }
     }
 
     private var exportCommands: [(String, () -> Void)] {
-        [
-            ("在 Finder 中显示", { if let url = store.currentNote?.url { NSWorkspace.shared.activateFileViewerSelecting([url]) } }),
-            ("导出 TXT 副本…", { exportTXT() }),
-            ("全部备份(ZIP)…", { exportBackup() }),
-        ]
+        var commands: [(String, () -> Void)] = []
+        if let url = store.currentNote?.url {
+            commands.append(("在 Finder 中显示", { NSWorkspace.shared.activateFileViewerSelecting([url]) }))
+        }
+        if store.isCurrentNoteEditable { commands.append(("导出 TXT 副本…", { exportTXT() })) }
+        commands.append(("全部备份(ZIP)…", { exportBackup() }))
+        return commands
     }
 
     private func exportBackup() {
@@ -693,6 +718,7 @@ struct EditorView: View {
         panel.allowedContentTypes = [.zip]
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
+            guard store.flushPendingSave() else { return }
             // 后台打包,完成后回主线程更新状态
             store.exportBackup(to: url) { ok in
                 store.saveStatus = ok ? "已备份 \(clockString(Date()))" : "备份失败"
@@ -708,6 +734,8 @@ struct HistorySheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var entries: [HistoryEntry] = []
     @State private var pendingRestore: HistoryEntry?
+    @State private var noteId: String?
+    @State private var restoreError: String?
     @State private var showRestoreDialog = false
 
     var body: some View {
@@ -719,6 +747,12 @@ struct HistorySheet: View {
                 Button("完成") { dismiss() }
             }
             .padding(14)
+            if let restoreError {
+                Text(restoreError)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.red)
+                    .padding(12)
+            }
             Divider()
             if entries.isEmpty {
                 Spacer()
@@ -751,7 +785,10 @@ struct HistorySheet: View {
         }
         .frame(width: 460, height: 460)
         .onAppear {
-            if let id = store.selectedId { entries = store.historyEntries(id: id) }
+            if let id = store.selectedId {
+                noteId = id
+                entries = store.historyEntries(id: id)
+            }
         }
         .confirmationDialog(
             "恢复到此版本?",
@@ -765,8 +802,12 @@ struct HistorySheet: View {
     }
 
     private func performRestore() {
-        if let e = pendingRestore { store.restore(e) }
+        guard let entry = pendingRestore, let noteId else { return }
         pendingRestore = nil
-        dismiss()
+        if store.restore(entry, noteId: noteId) {
+            dismiss()
+        } else {
+            restoreError = store.selectedId == noteId ? store.saveStatus : "当前笔记已切换，请重新打开历史版本。"
+        }
     }
 }
