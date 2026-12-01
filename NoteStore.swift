@@ -197,7 +197,7 @@ final class NoteStore: ObservableObject {
         return select(pick.id) ? pick.id : nil
     }
 
-    /// 后台备份笔记、历史和置顶。先在目标卷生成 ZIP，再原子替换旧备份。
+    /// 后台备份笔记目录。先在目标卷生成 ZIP，再原子替换旧备份。
     func exportBackup(to destination: URL, completion: @escaping (Bool) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let ok = self?.exportBackupSync(to: destination) ?? false
@@ -208,7 +208,8 @@ final class NoteStore: ObservableObject {
     nonisolated func exportBackupSync(to destination: URL) -> Bool {
         let fm = FileManager.default
         let staging = fm.temporaryDirectory.appendingPathComponent("shanji-backup-\(UUID())", isDirectory: true)
-        let parent = destination.deletingLastPathComponent()
+        let parent = destination.deletingLastPathComponent().resolvingSymlinksInPath()
+        let finalURL = parent.appendingPathComponent(destination.lastPathComponent)
         let output = parent.appendingPathComponent(".shanji-backup-\(UUID()).zip")
         defer {
             try? fm.removeItem(at: staging)
@@ -216,7 +217,8 @@ final class NoteStore: ObservableObject {
         }
         do {
             try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            try stageBackup(from: folder, to: staging, depth: 0)
+            let excluded = Set([staging.resolvingSymlinksInPath().path, finalURL.path])
+            try stageBackup(from: folder.resolvingSymlinksInPath(), to: staging, excluding: excluded)
             try fm.createDirectory(at: parent, withIntermediateDirectories: true)
             let zip = Process()
             zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
@@ -224,25 +226,27 @@ final class NoteStore: ObservableObject {
             zip.currentDirectoryURL = staging
             try zip.run()
             zip.waitUntilExit()
-            return zip.terminationStatus == 0 && rename(output.path, destination.path) == 0
+            return zip.terminationStatus == 0 && rename(output.path, finalURL.path) == 0
         } catch {
             return false
         }
     }
 
-    nonisolated private func stageBackup(from source: URL, to target: URL, depth: Int) throws {
+    nonisolated private func stageBackup(from source: URL, to target: URL, excluding paths: Set<String>) throws {
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
         for url in try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: Array(keys)) {
             let name = url.lastPathComponent
+            if paths.contains(url.path) { continue }
+            if url.pathExtension.lowercased() == "zip",
+               name.hasPrefix("闪记备份-") || name.hasPrefix(".shanji-backup-") { continue }
             let values = try url.resourceValues(forKeys: keys)
             guard values.isSymbolicLink != true else { continue }
             let copy = target.appendingPathComponent(name)
-            if values.isDirectory == true && (depth == 1 || (depth == 0 && name == ".history")) {
+            if values.isDirectory == true {
                 try fm.createDirectory(at: copy, withIntermediateDirectories: false)
-                try stageBackup(from: url, to: copy, depth: depth + 1)
-            } else if values.isRegularFile == true,
-                      (depth != 1 && url.pathExtension == "md") || (depth == 0 && [".pins.json", ".seeded"].contains(name)) {
+                try stageBackup(from: url, to: copy, excluding: paths)
+            } else if values.isRegularFile == true {
                 try fm.copyItem(at: url, to: copy)
             }
         }
@@ -494,7 +498,7 @@ final class NoteStore: ObservableObject {
         didAlertSaveFailure = false
         canSaveDraftCopy = false
         contentCache[note.id] = content
-        draft = content
+        if draft != content { draft = content }
         let renamed = renameIfNeeded(id: note.id)
         if let saved = currentNote {
             updateNote(id: saved.id, url: saved.url, content: content)
