@@ -241,7 +241,7 @@ struct RunTests {
         let store5 = NoteStore(directory: library, defaults: defaults)
         store5.showsSaveFailureAlert = false
         store5.select("未命名")
-        store5.draft = "正式标题 #仅此标签\n新正文"
+        store5.draft = "正式标题\n新正文 #仅此标签"
         check(store5.flushPendingSave() && store5.selectedId == "正式标题" &&
               store5.historyEntries(id: "正式标题").map(\.content) == ["旧正文"] &&
               store5.historyEntries(id: "未命名").isEmpty,
@@ -255,14 +255,14 @@ struct RunTests {
         store5.draft = "还没保存的草稿"
         check(!store5.restore(entry, noteId: "正式标题") &&
               store5.draft == "还没保存的草稿" &&
-              (try? String(contentsOf: noteURL, encoding: .utf8)) == "正式标题 #仅此标签\n新正文",
+              (try? String(contentsOf: noteURL, encoding: .utf8)) == "正式标题\n新正文 #仅此标签",
               "快照写入失败时，恢复保留磁盘版本和草稿")
         try! fm.removeItem(at: historyURL)
         try! fm.moveItem(at: historyAside, to: historyURL)
         store5.tagFilter = "仅此标签"
         check(store5.restore(entry, noteId: "正式标题") && store5.draft == "旧正文" &&
               store5.historyEntries(id: "正式标题").contains { $0.content == "还没保存的草稿" } &&
-              store5.historyEntries(id: "正式标题").contains { $0.content == "正式标题 #仅此标签\n新正文" },
+              store5.historyEntries(id: "正式标题").contains { $0.content == "正式标题\n新正文 #仅此标签" },
               "恢复成功时，未保存草稿和磁盘版本都进入历史")
         check(store5.tagFilter == nil, "正文失去最后一个标签后自动解除筛选")
         store5.select("UTF-16")
