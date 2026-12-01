@@ -4,6 +4,7 @@
 
 import Foundation
 import AppKit
+import Darwin
 
 // MARK: - 纯文本工具
 
@@ -118,6 +119,7 @@ final class NoteStore: ObservableObject {
     @Published var query = ""
     @Published var tagFilter: String?
     @Published var saveStatus = ""
+    @Published private(set) var canSaveDraftCopy = false
 
     let folder: URL
     let defaults: UserDefaults
@@ -159,11 +161,6 @@ final class NoteStore: ObservableObject {
         } else {
             select(notes.first?.id)
         }
-        // 退出前最后兜底:有未落盘的草稿就补一次保存
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
-                                               object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.flushPendingSave() }
-        }
     }
 
     // MARK: 置顶(.pins.json 与笔记同目录,纯文本可迁出)
@@ -180,7 +177,7 @@ final class NoteStore: ObservableObject {
     private func savePins() {
         let arr = Array(pinnedIds).sorted()
         if let data = try? JSONEncoder().encode(arr) {
-            try? data.write(to: pinsURL)
+            try? data.write(to: pinsURL, options: .atomic)
         }
     }
 
@@ -197,12 +194,10 @@ final class NoteStore: ObservableObject {
     func reviewRandom() -> String? {
         let pool = notes.filter { $0.id != selectedId }
         guard let pick = pool.randomElement() ?? notes.first else { return nil }
-        select(pick.id)
-        return pick.id
+        return select(pick.id) ? pick.id : nil
     }
 
-    /// 全部备份:整个笔记目录(含 .pins.json/.seeded 与 .history)打成 zip。
-    /// 后台执行避免大目录卡 UI;先写临时文件成功后再移到目标,失败不毁旧备份。
+    /// 后台备份笔记目录。先在目标卷生成 ZIP，再原子替换旧备份。
     func exportBackup(to destination: URL, completion: @escaping (Bool) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let ok = self?.exportBackupSync(to: destination) ?? false
@@ -210,67 +205,96 @@ final class NoteStore: ObservableObject {
         }
     }
 
-    @discardableResult
-    /// discardable result
     nonisolated func exportBackupSync(to destination: URL) -> Bool {
         let fm = FileManager.default
-        let tmpZip = fm.temporaryDirectory
-            .appendingPathComponent("shanji-backup-\(UUID().uuidString).zip")
-        try? fm.removeItem(at: tmpZip)
-        let zip = Process()
-        zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
-        zip.arguments = ["-r", "-q", tmpZip.path, "."]
-        zip.currentDirectoryURL = folder
-        var ok = false
+        let staging = fm.temporaryDirectory.appendingPathComponent("shanji-backup-\(UUID())", isDirectory: true)
+        let parent = destination.deletingLastPathComponent().resolvingSymlinksInPath()
+        let finalURL = parent.appendingPathComponent(destination.lastPathComponent)
+        let output = parent.appendingPathComponent(".shanji-backup-\(UUID()).zip")
+        defer {
+            try? fm.removeItem(at: staging)
+            try? fm.removeItem(at: output)
+        }
         do {
+            try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let excluded = Set([staging, finalURL].map { $0.resolvingSymlinksInPath().standardizedFileURL.path })
+            try stageBackup(from: folder.resolvingSymlinksInPath(), to: staging, excluding: excluded)
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            let zip = Process()
+            zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+            zip.arguments = ["-r", "-q", "-y", output.path, "."]
+            zip.currentDirectoryURL = staging
             try zip.run()
             zip.waitUntilExit()
-            if zip.terminationStatus == 0 {
-                try? fm.removeItem(at: destination)
-                try? fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fm.moveItem(at: tmpZip, to: destination)
-                ok = fm.fileExists(atPath: destination.path)
-            }
+            return zip.terminationStatus == 0 && rename(output.path, finalURL.path) == 0
         } catch {
-            ok = false
+            return false
         }
-        try? fm.removeItem(at: tmpZip)
-        return ok
+    }
+
+    nonisolated private func stageBackup(from source: URL, to target: URL, excluding paths: Set<String>) throws {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
+        for url in try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: Array(keys)) {
+            let name = url.lastPathComponent
+            let values = try url.resourceValues(forKeys: keys)
+            guard values.isSymbolicLink != true else { continue }
+            if paths.contains(url.resolvingSymlinksInPath().standardizedFileURL.path) { continue }
+            if url.pathExtension.lowercased() == "zip",
+               name.hasPrefix("闪记备份-") || name.hasPrefix(".shanji-backup-") { continue }
+            let copy = target.appendingPathComponent(name)
+            if values.isDirectory == true {
+                try fm.createDirectory(at: copy, withIntermediateDirectories: false)
+                try stageBackup(from: url, to: copy, excluding: paths)
+            } else if values.isRegularFile == true {
+                try fm.copyItem(at: url, to: copy)
+            }
+        }
     }
 
     // MARK: 读取
 
     func loadAll() {
         let fm = FileManager.default
-        let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
         var list: [Note] = []
         contentCache = [:]
         // 只看 .md:内部文件(.pins.json/.seeded)与 .history 目录天然不匹配;
         // 不再用「点开头」当隐藏判据,否则「.config 备忘.md」这类笔记会消失
         for url in files where url.pathExtension == "md" {
-            let content = normalizeLineEndings((try? String(contentsOf: url, encoding: .utf8)) ?? "")
+            let content = try? readNoteFile(url)
             let id = url.deletingPathExtension().lastPathComponent
             contentCache[id] = content
-            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date()
-            list.append(makeNote(id: id, url: url, content: content, mtime: mtime))
+            list.append(makeNote(id: id, url: url, content: content))
         }
-        list.sort { $0.updatedAt > $1.updatedAt }
         notes = list
+        sortNotes()
         validateTagFilter()
     }
 
-    private func makeNote(id: String, url: URL, content: String, mtime: Date) -> Note {
-        let title = firstNonEmptyLine(content)
+    private func readNoteFile(_ url: URL) throws -> String {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        return normalizeLineEndings(try String(contentsOf: url, encoding: .utf8))
+    }
+
+    private func makeNote(id: String, url: URL, content: String?) -> Note {
+        let text = content ?? ""
+        let title = firstNonEmptyLine(text)
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? Date()
         return Note(id: id,
                     url: url,
-                    title: title.isEmpty ? "新笔记" : title,
-                    preview: previewLine(content),
-                    tags: extractTags(from: content),
+                    title: content == nil ? id : (title.isEmpty ? "新笔记" : title),
+                    preview: previewLine(text),
+                    tags: extractTags(from: text),
                     updatedAt: mtime,
-                    charCount: content.count)
+                    charCount: text.count)
     }
 
     var currentNote: Note? { notes.first { $0.id == selectedId } }
+    var isCurrentNoteEditable: Bool { selectedId.flatMap { contentCache[$0] } != nil }
 
     var visibleNotes: [Note] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
@@ -295,22 +319,43 @@ final class NoteStore: ObservableObject {
 
     // MARK: 选中 / 新建
 
-    func select(_ id: String?) {
-        flushPendingSave()
+    @discardableResult
+    func select(_ id: String?) -> Bool {
+        let previousId = selectedId
+        guard flushPendingSave() else { return false }
+        if id == previousId && selectedId != previousId { return true } // 保存时重命名
+        openNote(id)
+        return true
+    }
+
+    private func openNote(_ id: String?) {
         selectedId = id
-        guard let id else { draft = ""; return }
-        draft = contentCache[id] ?? readContent(id)
-        if let n = notes.first(where: { $0.id == id }) {
-            saveStatus = "已打开 · \(clockString(n.updatedAt))"
+        canSaveDraftCopy = false
+        didAlertSaveFailure = false
+        guard let id, let note = currentNote else {
+            selectedId = nil
+            draft = ""
+            saveStatus = ""
+            defaults.removeObject(forKey: "shanji.lastSelected")
+            return
         }
+        let content = try? readNoteFile(note.url)
+        draft = content ?? ""
+        updateNote(id: id, url: note.url, content: content)
+        saveStatus = content == nil ? "无法读取此笔记，请检查文件权限或 UTF-8 编码" : "已打开 · \(clockString(currentNote?.updatedAt ?? Date()))"
         defaults.set(id, forKey: "shanji.lastSelected")
     }
 
-    private func readContent(_ id: String) -> String {
-        let url = folder.appendingPathComponent(id + ".md")
-        let c = normalizeLineEndings((try? String(contentsOf: url, encoding: .utf8)) ?? "")
-        contentCache[id] = c
-        return c
+    private func updateNote(id: String, url: URL, content: String?) {
+        let note = makeNote(id: id, url: url, content: content)
+        contentCache[id] = content
+        if let index = notes.firstIndex(where: { $0.id == id }) {
+            notes[index] = note
+        } else {
+            notes.append(note)
+        }
+        sortNotes()
+        validateTagFilter()
     }
 
     /// 标签过滤的来源被删光时自动解除,避免列表空且无 chip 可点
@@ -320,48 +365,79 @@ final class NoteStore: ObservableObject {
         }
     }
 
-    /// 外部编辑感知:磁盘内容与缓存不同、且本地无未保存编辑 → 静默采用(不被自动保存覆盖)
-    private func syncExternalEditsIfNeeded() {
-        guard let id = selectedId, let idx = notes.firstIndex(where: { $0.id == id }) else { return }
-        let cached = contentCache[id] ?? ""
-        guard draft == cached else { return }   // 本地有未保存编辑,不覆盖
-        let url = notes[idx].url
-        guard let diskRaw = try? String(contentsOf: url, encoding: .utf8) else { return }
-        let disk = normalizeLineEndings(diskRaw)
-        guard disk != cached else { return }
-        contentCache[id] = disk
-        draft = disk
-        let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date()
-        notes[idx] = makeNote(id: id, url: url, content: disk, mtime: mtime)
-        saveStatus = "已同步外部修改 \(clockString(Date()))"
+    /// 仅编辑器没有未保存内容时，同步外部修改
+    func syncExternalEdits() {
+        guard let note = currentNote else { return }
+        let cached = contentCache[note.id]
+        guard cached == nil || draft == cached else { return }
+        if let disk = try? readNoteFile(note.url), disk != cached {
+            draft = disk
+            updateNote(id: note.id, url: note.url, content: disk)
+            saveStatus = "已同步外部修改 \(clockString(Date()))"
+        }
     }
 
-    /// 新建:已有空笔记就复用,避免堆积空文件
-    func createNote() {
-        flushPendingSave()
-        if let empty = notes.first(where: { (contentCache[$0.id] ?? "") == "" }) {
-            select(empty.id)
-            return
+    /// 新建只复用已成功读取且目前仍为空的文件
+    @discardableResult
+    func createNote() -> Bool {
+        guard flushPendingSave() else { return false }
+        for note in notes where contentCache[note.id] == "" {
+            if (try? readNoteFile(note.url)) == "" {
+                openNote(note.id)
+                return true
+            }
         }
-        var name = "未命名"
-        var url = folder.appendingPathComponent(name + ".md")
-        var i = 2
-        while FileManager.default.fileExists(atPath: url.path) {
-            name = "未命名-\(i)"
-            url = folder.appendingPathComponent(name + ".md")
-            i += 1
+        do {
+            try createFile(content: "", base: "未命名")
+            return true
+        } catch {
+            saveStatus = "新建失败：\(error.localizedDescription)"
+            return false
         }
-        try? "".write(to: url, atomically: true, encoding: .utf8)
-        loadAll()
-        select(url.deletingPathExtension().lastPathComponent)
+    }
+
+    private func unusedId(basedOn base: String) -> String {
+        let fm = FileManager.default
+        var id = base
+        var suffix = 2
+        while fm.fileExists(atPath: folder.appendingPathComponent(id + ".md").path)
+            || fm.fileExists(atPath: historyFolder.appendingPathComponent(id).path) {
+            id = "\(base)-\(suffix)"
+            suffix += 1
+        }
+        return id
+    }
+
+    private func createFile(content: String, base: String) throws {
+        let id = unusedId(basedOn: base)
+        let url = folder.appendingPathComponent(id + ".md")
+        try Data(content.utf8).write(to: url, options: .withoutOverwriting)
+        updateNote(id: id, url: url, content: content)
+        openNote(id)
+    }
+
+    func saveDraftCopy() {
+        guard canSaveDraftCopy else { return }
+        do {
+            let original = selectedId
+            try createFile(content: draft, base: slug(firstNonEmptyLine(draft)) + "-草稿")
+            if let note = notes.first(where: { $0.id == original }) {
+                updateNote(id: note.id, url: note.url, content: try? readNoteFile(note.url))
+            }
+            saveStatus = "草稿已另存为新笔记"
+        } catch {
+            saveStatus = "另存失败：\(error.localizedDescription)"
+        }
     }
 
     // MARK: 保存
 
     func scheduleSave() {
-        // 程序化改 draft(切换笔记/恢复版本)也会触发 onChange:
-        // 草稿与缓存一致时不进入保存流程,避免状态卡在「保存中…」
-        guard let id = selectedId, draft != (contentCache[id] ?? "") else { return }
+        guard let id = selectedId, let cached = contentCache[id] else { return }
+        if draft == cached {
+            if saveTask != nil || canSaveDraftCopy { flushPendingSave() }
+            return
+        }
         saveTask?.cancel()
         saveStatus = "保存中…"
         saveTask = Task { @MainActor [weak self] in
@@ -371,50 +447,82 @@ final class NoteStore: ObservableObject {
         }
     }
 
-    /// 立即把草稿写盘(取消尚未执行的定时任务)
-    func flushPendingSave() {
-        syncExternalEditsIfNeeded()
+    /// 调用方可据此决定是否继续切换、删除或退出
+    @discardableResult
+    func flushPendingSave() -> Bool {
+        let hadPendingSave = saveTask != nil
         saveTask?.cancel()
         saveTask = nil
-        if let id = selectedId { saveNow(id: id) }
+        guard let id = selectedId, let cached = contentCache[id], draft != cached else {
+            if hadPendingSave || canSaveDraftCopy {
+                saveStatus = "已保存 \(clockString(Date()))"
+                canSaveDraftCopy = false
+                didAlertSaveFailure = false
+            }
+            syncExternalEdits()
+            return true
+        }
+        return saveNow(id: id)
     }
 
-    /// 外部编辑感知(供切回前台时调用)
-    func syncExternalEdits() { syncExternalEditsIfNeeded() }
+    @discardableResult
+    func saveNow(id: String) -> Bool {
+        guard selectedId == id, let cached = contentCache[id] else { return false }
+        guard draft != cached else { return true }
+        return writeCurrentNote(draft, restoring: false)
+    }
 
-    func saveNow(id: String, forceSnapshot: Bool = false) {
-        guard selectedId == id else { return }
-        let content = draft
-        let old = contentCache[id] ?? ""
-        guard content != old else { return }
-        guard let idx = notes.firstIndex(where: { $0.id == id }) else { return }
-        let url = notes[idx].url
-        maybeSnapshot(id: id, old: old, new: content, force: forceSnapshot)
+    private func writeCurrentNote(_ content: String, restoring: Bool) -> Bool {
+        guard let note = currentNote, let old = contentCache[note.id] else { return false }
+        var snapshotFailed = false
         do {
-            try content.write(to: url, atomically: true, encoding: .utf8)
+            if try readNoteFile(note.url) != old {
+                return reportSaveFailure("磁盘上的笔记已被外部修改", restoring: restoring)
+            }
+            do {
+                try maybeSnapshot(id: note.id, old: old, new: content, force: restoring)
+                if restoring && draft != old {
+                    try maybeSnapshot(id: note.id, old: draft, new: content, force: true)
+                }
+            } catch {
+                if restoring { return reportSaveFailure("无法创建恢复前的快照。\(error.localizedDescription)", restoring: true) }
+                snapshotFailed = true
+            }
+            if try readNoteFile(note.url) != old {
+                return reportSaveFailure("磁盘上的笔记已被外部修改", restoring: restoring)
+            }
+            try content.write(to: note.url, atomically: true, encoding: .utf8)
         } catch {
-            // 写盘失败:缓存不更新 → 下次键入/退出自动重试;磁盘保持旧内容
-            saveStatus = "保存失败:\(error.localizedDescription)"
+            return reportSaveFailure(error.localizedDescription, restoring: restoring)
+        }
+        didAlertSaveFailure = false
+        canSaveDraftCopy = false
+        contentCache[note.id] = content
+        if draft != content { draft = content }
+        let renamed = renameIfNeeded(id: note.id)
+        if let saved = currentNote {
+            updateNote(id: saved.id, url: saved.url, content: content)
+        }
+        saveStatus = restoring ? "已恢复 \(clockString(Date()))" : "已保存 \(clockString(Date()))"
+        if !renamed { saveStatus += " · 重命名失败" }
+        if snapshotFailed { saveStatus += " · 未能保存历史快照" }
+        return true
+    }
+
+    private func reportSaveFailure(_ reason: String, restoring: Bool) -> Bool {
+        let action = restoring ? "恢复" : "保存"
+        saveStatus = "\(action)失败：\(reason)"
+        canSaveDraftCopy = selectedId.flatMap { contentCache[$0] }.map { draft != $0 } ?? false
+        if !restoring {
             if !didAlertSaveFailure && showsSaveFailureAlert {
                 didAlertSaveFailure = true
                 let alert = NSAlert()
                 alert.messageText = "笔记未能保存"
-                alert.informativeText = "写入「\(url.lastPathComponent)」失败(\(error.localizedDescription))。\n内容仍在编辑器里,稍后会自动重试;请检查磁盘空间或文稿夹权限。"
+                alert.informativeText = "\(reason)。\n草稿仍在编辑器里，可以重试保存、另存为新笔记或导出 TXT。"
                 alert.runModal()
             }
-            return
         }
-        didAlertSaveFailure = false
-        contentCache[id] = content
-        renameIfNeeded(id: id)
-        if let newId = selectedId, let i = notes.firstIndex(where: { $0.id == newId }) {
-            let u = notes[i].url
-            let mtime = (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date()
-            let c = contentCache[newId] ?? content
-            notes[i] = makeNote(id: newId, url: u, content: c, mtime: mtime)
-        }
-        sortNotes()
-        saveStatus = "已保存 \(clockString(Date()))"
+        return false
     }
 
     private func sortNotes() {
@@ -427,28 +535,28 @@ final class NoteStore: ObservableObject {
     }
 
     /// 内容首次有标题时,把「未命名」文件改成标题名;之后文件名保持稳定
-    private func renameIfNeeded(id: String) {
-        guard let idx = notes.firstIndex(where: { $0.id == id }) else { return }
-        let current = notes[idx].id
-        let isDefault = current == "未命名" || current.hasPrefix("未命名-")
-        guard isDefault else { return }
+    private func renameIfNeeded(id: String) -> Bool {
+        guard let idx = notes.firstIndex(where: { $0.id == id }),
+              id.range(of: #"^未命名(?:-[0-9]+)?$"#, options: .regularExpression) != nil else { return true }
         let title = firstNonEmptyLine(contentCache[id] ?? "")
-        guard !title.isEmpty else { return }
-        var target = slug(title)
-        var url = folder.appendingPathComponent(target + ".md")
-        var n = 2
-        while FileManager.default.fileExists(atPath: url.path) && url != notes[idx].url {
-            target = "\(slug(title))-\(n)"
-            url = folder.appendingPathComponent(target + ".md")
-            n += 1
-        }
-        guard url != notes[idx].url else { return }
+        let base = slug(title)
+        guard !title.isEmpty, base != id else { return true }
+        let fm = FileManager.default
+        let target = unusedId(basedOn: base)
+        let url = folder.appendingPathComponent(target + ".md")
+        let previousHistory = historyFolder.appendingPathComponent(id, isDirectory: true)
+        let nextHistory = historyFolder.appendingPathComponent(target, isDirectory: true)
+        var historyMoved = false
         do {
-            try FileManager.default.moveItem(at: notes[idx].url, to: url)
+            if fm.fileExists(atPath: previousHistory.path) {
+                guard isDirectory(historyFolder), isDirectory(previousHistory) else { return false }
+                try fm.moveItem(at: previousHistory, to: nextHistory)
+                historyMoved = true
+            }
+            try fm.moveItem(at: notes[idx].url, to: url)
         } catch {
-            // 改名失败:保持旧文件名与旧 id,避免状态与磁盘分裂出重复笔记
-            saveStatus = "重命名失败,保持原文件名"
-            return
+            if historyMoved { try? fm.moveItem(at: nextHistory, to: previousHistory) }
+            return false
         }
         contentCache[target] = contentCache[id]
         contentCache.removeValue(forKey: id)
@@ -458,21 +566,37 @@ final class NoteStore: ObservableObject {
         if pinnedIds.remove(id) != nil { pinnedIds.insert(target); savePins() }
         if selectedId == id { selectedId = target }
         defaults.set(target, forKey: "shanji.lastSelected")
+        return true
     }
 
     // MARK: 快照 / 历史
 
     private func historyFiles(id: String) -> [URL] {
         let dir = historyFolder.appendingPathComponent(id, isDirectory: true)
-        return ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
-            .filter { $0.pathExtension == "md" }
+        guard isDirectory(historyFolder), isDirectory(dir) else { return [] }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        return ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys))) ?? [])
+            .filter { url in
+                guard url.pathExtension == "md", let values = try? url.resourceValues(forKeys: keys) else { return false }
+                return values.isRegularFile == true && values.isSymbolicLink != true
+            }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
-    private func maybeSnapshot(id: String, old: String, new: String, force: Bool = false) {
-        guard !old.isEmpty else { return }
+    private func isDirectory(_ url: URL) -> Bool {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return attributes?[.type] as? FileAttributeType == .typeDirectory
+    }
+
+    private func maybeSnapshot(id: String, old: String, new: String, force: Bool = false) throws {
+        guard force || !old.isEmpty else { return }
+        let fm = FileManager.default
+        guard isDirectory(historyFolder) else { throw CocoaError(.fileWriteInvalidFileName) }
         let dir = historyFolder.appendingPathComponent(id, isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: dir.path) {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        }
+        guard isDirectory(dir) else { throw CocoaError(.fileWriteInvalidFileName) }
         let existing = historyFiles(id: id)
         let now = Date()
         // 小改动 5 分钟一份;大改动实时一份;force(如恢复版本前)无条件存档
@@ -480,19 +604,40 @@ final class NoteStore: ObservableObject {
            let lastURL = existing.last,
            let lastDate = (try? lastURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
            now.timeIntervalSince(lastDate) < Self.snapshotInterval,
-           abs(new.count - old.count) < Self.snapshotBigChange {
+           !isLargeChange(from: old, to: new) {
             return
         }
-        let stampName = Self.filenameStamp(now) + ".md"
-        try? old.write(to: dir.appendingPathComponent(stampName), atomically: true, encoding: .utf8)
-        if existing.count >= Self.maxVersions, let oldest = existing.first {
-            try? FileManager.default.removeItem(at: oldest)
+        var stamp = now
+        var url = dir.appendingPathComponent(Self.filenameStamp(stamp) + ".md")
+        while fm.fileExists(atPath: url.path) {
+            stamp = stamp.addingTimeInterval(0.001)
+            url = dir.appendingPathComponent(Self.filenameStamp(stamp) + ".md")
         }
+        try Data(old.utf8).write(to: url, options: .withoutOverwriting)
+        for oldest in existing.prefix(max(0, existing.count + 1 - Self.maxVersions)) {
+            try? fm.removeItem(at: oldest)
+        }
+    }
+
+    private func isLargeChange(from old: String, to new: String) -> Bool {
+        var prefix = 0
+        for (a, b) in zip(old, new) {
+            if a != b { break }
+            prefix += 1
+        }
+        let oldTail = old.dropFirst(prefix)
+        let newTail = new.dropFirst(prefix)
+        var suffix = 0
+        for (a, b) in zip(oldTail.reversed(), newTail.reversed()) {
+            if a != b { break }
+            suffix += 1
+        }
+        return max(oldTail.count, newTail.count) - suffix >= Self.snapshotBigChange
     }
 
     func historyEntries(id: String) -> [HistoryEntry] {
         historyFiles(id: id).reversed().compactMap { url in
-            guard let c = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+            guard let c = try? readNoteFile(url) else { return nil }
             // 文件名时间戳(UTC)才是权威:mtime 在备份/Git 恢复后会变
             let stem = url.deletingPathExtension().lastPathComponent
             let d = Self.dateFromStamp(stem)
@@ -503,10 +648,13 @@ final class NoteStore: ObservableObject {
     }
 
     /// 恢复历史版本:无论启发式如何,当前内容都会先强制存为一版(对话承诺)
-    func restore(_ entry: HistoryEntry) {
-        guard let id = selectedId else { return }
-        draft = entry.content
-        saveNow(id: id, forceSnapshot: true)
+    @discardableResult
+    func restore(_ entry: HistoryEntry, noteId: String) -> Bool {
+        guard selectedId == noteId, isCurrentNoteEditable else { return false }
+        saveTask?.cancel()
+        saveTask = nil
+        if draft == entry.content && contentCache[noteId] == entry.content { return true }
+        return writeCurrentNote(entry.content, restoring: true)
     }
 
     static func filenameStamp(_ d: Date) -> String {
@@ -529,7 +677,7 @@ final class NoteStore: ObservableObject {
 
     /// 移到废纸篓(可在 Finder 找回);废纸篓失败时不删任何东西,历史跟随正文一起进废纸篓
     func deleteSelected() {
-        flushPendingSave()
+        guard flushPendingSave() else { return }
         guard let id = selectedId, let idx = notes.firstIndex(where: { $0.id == id }) else { return }
         let url = notes[idx].url
         let trash: (URL) throws -> Void = trashHandler ?? { u in
@@ -542,13 +690,17 @@ final class NoteStore: ObservableObject {
             return
         }
         // 正文已进废纸篓 → 历史快照目录跟进(都走废纸篓,保持「可找回」承诺)
-        try? trash(historyFolder.appendingPathComponent(id, isDirectory: true))
+        let history = historyFolder.appendingPathComponent(id, isDirectory: true)
+        var historyTrashed = true
+        if isDirectory(historyFolder), FileManager.default.fileExists(atPath: history.path) {
+            do { try trash(history) } catch { historyTrashed = false }
+        }
         contentCache.removeValue(forKey: id)
         notes.remove(at: idx)
         if pinnedIds.remove(id) != nil { savePins() }
-        selectedId = nil
-        select(notes.first?.id)
+        openNote(notes.first?.id)
         validateTagFilter()
+        if !historyTrashed { saveStatus = "正文已移到废纸篓 · 历史快照仍保留在原目录" }
     }
 
     private func seedWelcomeIfNeeded() {
@@ -557,8 +709,9 @@ final class NoteStore: ObservableObject {
         let marker = folder.appendingPathComponent(".seeded")
         let hasMd = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
             .contains { $0.pathExtension == "md" }
-        guard !hasMd, !FileManager.default.fileExists(atPath: marker.path) else {
-            try? Data().write(to: marker)   // 已有笔记也补写标记
+        guard !FileManager.default.fileExists(atPath: marker.path) else { return }
+        if hasMd {
+            try? Data().write(to: marker, options: .withoutOverwriting)
             return
         }
         let welcome = """
@@ -575,8 +728,12 @@ final class NoteStore: ObservableObject {
 
         删掉这条,从空白开始。
         """
-        try? welcome.write(to: folder.appendingPathComponent("欢迎使用闪记.md"), atomically: true, encoding: .utf8)
-        try? Data().write(to: marker)
+        do {
+            try Data(welcome.utf8).write(to: folder.appendingPathComponent("欢迎使用闪记.md"), options: .withoutOverwriting)
+            try Data().write(to: marker, options: .withoutOverwriting)
+        } catch {
+            // 若目录暂时不可写，下次启动会再试。
+        }
         loadAll()
     }
 }

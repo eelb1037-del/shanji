@@ -9,21 +9,36 @@ struct RunTests {
     static func main() {
         var passed = 0
         var failures: [String] = []
+        func log(_ message: String) {
+            FileHandle.standardOutput.write(Data((message + "\n").utf8))
+        }
         func check(_ cond: Bool, _ name: String) {
             if cond {
                 passed += 1
-                print("  ✓ \(name)")
+                log("  ✓ \(name)")
             } else {
                 failures.append(name)
-                print("  ❌ \(name)")
+                log("  ❌ \(name)")
             }
         }
+        func require<T>(_ value: T?, _ description: String) -> T {
+            guard let value else {
+                log("  ❌ 后续测试缺少 \(description)")
+                exit(1)
+            }
+            return value
+        }
 
-        print("运行闪记逻辑测试…")
+        log("运行闪记逻辑测试…")
         let fm = FileManager.default
         let dir = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("shanji-test-\(UUID().uuidString)", isDirectory: true)
-        let defaults = UserDefaults(suiteName: "shanji-test-\(UUID().uuidString)")!
+        let suite = "shanji-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer {
+            try? fm.removeItem(at: dir)
+            defaults.removePersistentDomain(forName: suite)
+        }
 
         // 1) 纯文本工具
         check(extractTags(from: "记录 #工作 与 #生活,再来一个 #工作,以及 #todo-2") == ["工作", "生活", "todo-2"],
@@ -96,8 +111,8 @@ struct RunTests {
         store2.createNote()
         store2.draft = "待办事项 #todo\n买牛奶"
         store2.saveNow(id: store2.selectedId!)
-        let todoId = store2.notes[0].id                       // 最新修改的
-        let welcomeId = store2.notes[1].id                    // 旧的
+        let todoId = require(store2.notes.first { $0.title == "待办事项 #todo" }?.id, "待办笔记")
+        let welcomeId = require(store2.notes.first { $0.title == "欢迎使用闪记" }?.id, "欢迎笔记")
         store2.togglePin(welcomeId)
         check(store2.isPinned(welcomeId) && store2.notes[0].id == welcomeId,
               "置顶排序:置顶条目越到最前")
@@ -125,14 +140,16 @@ struct RunTests {
         store3.saveNow(id: todoId)
         store3.draft = String(repeating: "v2 大改,", count: 120)   // 大改 → 快照 v1
         store3.saveNow(id: todoId)
-        store3.draft = "v3 只改一个字"                              // 小改 → 不快照
+        let latest = store3.draft + "改"                            // 小改 → 不快照
+        store3.draft = latest
         store3.saveNow(id: todoId)
         let beforeRestore = store3.historyEntries(id: todoId).count
-        store3.restore(store3.historyEntries(id: todoId)[0])        // 恢复 v1
+        let revision = require(store3.historyEntries(id: todoId).first, "待办笔记历史")
+        let restored = store3.restore(revision, noteId: todoId)
         let afterRestore = store3.historyEntries(id: todoId)
-        check(afterRestore.count == beforeRestore + 1,
+        check(restored && afterRestore.count == beforeRestore + 1,
               "回归#2:恢复前强制存档(数量+1)")
-        check(afterRestore.contains { $0.content == "v3 只改一个字" },
+        check(afterRestore.contains { $0.content == latest },
               "回归#2:v3 未丢失(进快照)")
 
         // 11) 回归:点开头标题重启后可见(#5)
@@ -173,6 +190,18 @@ struct RunTests {
         try? "外部又改了".write(to: extURL, atomically: true, encoding: .utf8)
         store4.syncExternalEdits()
         check(store4.draft == "我改了草稿", "回归#3:本地有编辑时不覆盖")
+        check(!store4.flushPendingSave() && store4.canSaveDraftCopy &&
+              (try? String(contentsOf: extURL, encoding: .utf8)) == "外部又改了",
+              "外部冲突阻止写盘，保留磁盘版本")
+        store4.saveDraftCopy()
+        let copyURL = store4.currentNote?.url
+        check(store4.selectedId != extId && store4.draft == "我改了草稿" &&
+              copyURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) } == "我改了草稿" &&
+              (try? String(contentsOf: extURL, encoding: .utf8)) == "外部又改了",
+              "冲突草稿可另存，原笔记保持不变")
+        try? "未选中笔记的新内容".write(to: extURL, atomically: true, encoding: .utf8)
+        store4.select(extId)
+        check(store4.draft == "未选中笔记的新内容", "选中笔记时重新读盘")
 
         // 15) 回归:写盘失败明示 + 恢复可写后重试成功(#1)
         let rwId = store4.selectedId!
@@ -182,6 +211,13 @@ struct RunTests {
         store4.draft = "写不进去的内容"
         store4.saveNow(id: rwId)
         check(store4.saveStatus.hasPrefix("保存失败"), "回归#1:写失败明示(不再假装已保存)")
+        check(!store4.select(store4.notes.first { $0.id != rwId }!.id) &&
+              store4.selectedId == rwId && store4.draft == "写不进去的内容",
+              "保存失败时拒绝切换并保留草稿")
+        var trashCalls = 0
+        store4.trashHandler = { _ in trashCalls += 1 }
+        store4.deleteSelected()
+        check(trashCalls == 0 && store4.draft == "写不进去的内容", "保存失败时拒绝删除")
         try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
         store4.saveNow(id: rwId)   // 下次键入/退出会自动重试,这里直接触发
         check(store4.saveStatus.hasPrefix("已保存"), "回归#1:恢复可写后重试成功")
@@ -193,7 +229,79 @@ struct RunTests {
         check(store4.notes.count == delCount && store4.saveStatus.hasPrefix("删除失败"),
               "回归#4:废纸篓失败则不删除")
 
-        // 17) 汇报
+        // 17) 恢复失败、历史迁移、编码异常和备份范围
+        let isolated = dir.appendingPathComponent("isolated", isDirectory: true)
+        let library = isolated.appendingPathComponent("notes", isDirectory: true)
+        try! fm.createDirectory(at: library, withIntermediateDirectories: true)
+        let oldName = library.appendingPathComponent("未命名.md")
+        try! "旧正文".write(to: oldName, atomically: true, encoding: .utf8)
+        let encoded = library.appendingPathComponent("UTF-16.md")
+        let originalBytes = Data([0xFF, 0xFE, 0x31, 0x00, 0x32, 0x00])
+        try! originalBytes.write(to: encoded)
+        let store5 = NoteStore(directory: library, defaults: defaults)
+        store5.showsSaveFailureAlert = false
+        store5.select("未命名")
+        store5.draft = "正式标题\n新正文 #仅此标签"
+        check(store5.flushPendingSave() && store5.selectedId == "正式标题" &&
+              store5.historyEntries(id: "正式标题").map(\.content) == ["旧正文"] &&
+              store5.historyEntries(id: "未命名").isEmpty,
+              "首次改名时历史跟随正文")
+        let noteURL = library.appendingPathComponent("正式标题.md")
+        let historyURL = library.appendingPathComponent(".history/正式标题")
+        let historyAside = isolated.appendingPathComponent("history-original")
+        let entry = require(store5.historyEntries(id: "正式标题").first, "改名后的笔记历史")
+        try! fm.moveItem(at: historyURL, to: historyAside)
+        try! Data().write(to: historyURL)
+        store5.draft = "还没保存的草稿"
+        check(!store5.restore(entry, noteId: "正式标题") &&
+              store5.draft == "还没保存的草稿" &&
+              (try? String(contentsOf: noteURL, encoding: .utf8)) == "正式标题\n新正文 #仅此标签",
+              "快照写入失败时，恢复保留磁盘版本和草稿")
+        try! fm.removeItem(at: historyURL)
+        try! fm.moveItem(at: historyAside, to: historyURL)
+        store5.tagFilter = "仅此标签"
+        check(store5.restore(entry, noteId: "正式标题") && store5.draft == "旧正文" &&
+              store5.historyEntries(id: "正式标题").contains { $0.content == "还没保存的草稿" } &&
+              store5.historyEntries(id: "正式标题").contains { $0.content == "正式标题\n新正文 #仅此标签" },
+              "恢复成功时，未保存草稿和磁盘版本都进入历史")
+        check(store5.tagFilter == nil, "正文失去最后一个标签后自动解除筛选")
+        store5.select("UTF-16")
+        check(!store5.isCurrentNoteEditable, "无法解码的 Markdown 以只读状态打开")
+        check(store5.createNote() && store5.selectedId == "未命名" &&
+              store5.historyEntries(id: "未命名").isEmpty && (try? Data(contentsOf: encoded)) == originalBytes,
+              "新建保留无法解码的原文件，新笔记也不继承旧快照")
+
+        let unrelated = isolated.appendingPathComponent("outside.md")
+        try! "目录外的测试内容".write(to: unrelated, atomically: true, encoding: .utf8)
+        try! fm.createSymbolicLink(at: library.appendingPathComponent("linked.md"), withDestinationURL: unrelated)
+        try! fm.createSymbolicLink(at: library.appendingPathComponent(".history/linked"), withDestinationURL: historyAside)
+        try! fm.createSymbolicLink(at: historyURL.appendingPathComponent("linked.md"), withDestinationURL: unrelated)
+        let backup = library.appendingPathComponent("backup.zip")
+        let attachments = library.appendingPathComponent("attachments", isDirectory: true)
+        try! fm.createDirectory(at: attachments, withIntermediateDirectories: false)
+        try! Data([42]).write(to: attachments.appendingPathComponent("trace.zip"))
+        try! Data([42]).write(to: library.appendingPathComponent("闪记备份-old-marker.zip"))
+        store5.togglePin("正式标题")
+        let backupsCreated = store5.exportBackupSync(to: backup) && store5.exportBackupSync(to: backup)
+        let listZip = Process()
+        let output = Pipe()
+        listZip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        listZip.arguments = ["-Z1", backup.path]
+        listZip.standardOutput = output
+        try! listZip.run()
+        let names = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        listZip.waitUntilExit()
+        check(backupsCreated && listZip.terminationStatus == 0 && names.contains("UTF-16.md") &&
+              names.contains(".pins.json") && names.contains(".history/") && names.contains("attachments/trace.zip") &&
+              !names.contains("linked") && !names.contains("backup.zip") && !names.contains("old-marker.zip"),
+              "备份保留笔记、历史、置顶和附件，排除符号链接及旧备份")
+        let occupied = isolated.appendingPathComponent("occupied.zip", isDirectory: true)
+        try! fm.createDirectory(at: occupied, withIntermediateDirectories: false)
+        let keep = occupied.appendingPathComponent("keep")
+        try! Data([42]).write(to: keep)
+        check(!store5.exportBackupSync(to: occupied) && (try? Data(contentsOf: keep)) == Data([42]),
+              "无法替换备份目标时保留原目标")
+
         if failures.isEmpty {
             print("✅ 全部 \(passed) 项测试通过")
         } else {
