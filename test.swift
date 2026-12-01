@@ -280,7 +280,7 @@ struct RunTests {
         let attachments = library.appendingPathComponent("attachments", isDirectory: true)
         try! fm.createDirectory(at: attachments, withIntermediateDirectories: false)
         try! Data([42]).write(to: attachments.appendingPathComponent("trace.zip"))
-        try! Data([42]).write(to: library.appendingPathComponent("闪记备份-旧版.zip"))
+        try! Data([42]).write(to: library.appendingPathComponent("闪记备份-old-marker.zip"))
         store5.togglePin("正式标题")
         let backupsCreated = store5.exportBackupSync(to: backup) && store5.exportBackupSync(to: backup)
         let listZip = Process()
@@ -293,7 +293,7 @@ struct RunTests {
         listZip.waitUntilExit()
         check(backupsCreated && listZip.terminationStatus == 0 && names.contains("UTF-16.md") &&
               names.contains(".pins.json") && names.contains(".history/") && names.contains("attachments/trace.zip") &&
-              !names.contains("linked") && !names.contains("backup.zip") && !names.contains("闪记备份-旧版.zip"),
+              !names.contains("linked") && !names.contains("backup.zip") && !names.contains("old-marker.zip"),
               "备份保留笔记、历史、置顶和附件，排除符号链接及旧备份")
         let occupied = isolated.appendingPathComponent("occupied.zip", isDirectory: true)
         try! fm.createDirectory(at: occupied, withIntermediateDirectories: false)

@@ -217,7 +217,7 @@ final class NoteStore: ObservableObject {
         }
         do {
             try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            let excluded = Set([staging.resolvingSymlinksInPath().path, finalURL.path])
+            let excluded = Set([staging, finalURL].map { $0.resolvingSymlinksInPath().standardizedFileURL.path })
             try stageBackup(from: folder.resolvingSymlinksInPath(), to: staging, excluding: excluded)
             try fm.createDirectory(at: parent, withIntermediateDirectories: true)
             let zip = Process()
@@ -237,11 +237,11 @@ final class NoteStore: ObservableObject {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
         for url in try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: Array(keys)) {
             let name = url.lastPathComponent
-            if paths.contains(url.path) { continue }
-            if url.pathExtension.lowercased() == "zip",
-               name.hasPrefix("闪记备份-") || name.hasPrefix(".shanji-backup-") { continue }
             let values = try url.resourceValues(forKeys: keys)
             guard values.isSymbolicLink != true else { continue }
+            if paths.contains(url.resolvingSymlinksInPath().standardizedFileURL.path) { continue }
+            if url.pathExtension.lowercased() == "zip",
+               name.hasPrefix("闪记备份-") || name.hasPrefix(".shanji-backup-") { continue }
             let copy = target.appendingPathComponent(name)
             if values.isDirectory == true {
                 try fm.createDirectory(at: copy, withIntermediateDirectories: false)
