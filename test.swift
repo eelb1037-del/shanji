@@ -9,17 +9,27 @@ struct RunTests {
     static func main() {
         var passed = 0
         var failures: [String] = []
+        func log(_ message: String) {
+            FileHandle.standardOutput.write(Data((message + "\n").utf8))
+        }
         func check(_ cond: Bool, _ name: String) {
             if cond {
                 passed += 1
-                print("  ✓ \(name)")
+                log("  ✓ \(name)")
             } else {
                 failures.append(name)
-                print("  ❌ \(name)")
+                log("  ❌ \(name)")
             }
         }
+        func require<T>(_ value: T?, _ description: String) -> T {
+            guard let value else {
+                log("  ❌ 后续测试缺少 \(description)")
+                exit(1)
+            }
+            return value
+        }
 
-        print("运行闪记逻辑测试…")
+        log("运行闪记逻辑测试…")
         let fm = FileManager.default
         let dir = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("shanji-test-\(UUID().uuidString)", isDirectory: true)
@@ -101,8 +111,8 @@ struct RunTests {
         store2.createNote()
         store2.draft = "待办事项 #todo\n买牛奶"
         store2.saveNow(id: store2.selectedId!)
-        let todoId = store2.notes[0].id                       // 最新修改的
-        let welcomeId = store2.notes[1].id                    // 旧的
+        let todoId = require(store2.notes.first { $0.title == "待办事项 #todo" }?.id, "待办笔记")
+        let welcomeId = require(store2.notes.first { $0.title == "欢迎使用闪记" }?.id, "欢迎笔记")
         store2.togglePin(welcomeId)
         check(store2.isPinned(welcomeId) && store2.notes[0].id == welcomeId,
               "置顶排序:置顶条目越到最前")
@@ -134,7 +144,8 @@ struct RunTests {
         store3.draft = latest
         store3.saveNow(id: todoId)
         let beforeRestore = store3.historyEntries(id: todoId).count
-        let restored = store3.restore(store3.historyEntries(id: todoId)[0], noteId: todoId)
+        let revision = require(store3.historyEntries(id: todoId).first, "待办笔记历史")
+        let restored = store3.restore(revision, noteId: todoId)
         let afterRestore = store3.historyEntries(id: todoId)
         check(restored && afterRestore.count == beforeRestore + 1,
               "回归#2:恢复前强制存档(数量+1)")
@@ -238,7 +249,7 @@ struct RunTests {
         let noteURL = library.appendingPathComponent("正式标题.md")
         let historyURL = library.appendingPathComponent(".history/正式标题")
         let historyAside = isolated.appendingPathComponent("history-original")
-        let entry = store5.historyEntries(id: "正式标题")[0]
+        let entry = require(store5.historyEntries(id: "正式标题").first, "改名后的笔记历史")
         try! fm.moveItem(at: historyURL, to: historyAside)
         try! Data().write(to: historyURL)
         store5.draft = "还没保存的草稿"
