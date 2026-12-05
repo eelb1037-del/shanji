@@ -520,11 +520,18 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         }
     }
 
+    /// 选区碰到的行。围栏行的显隐跟着整个代码块走,所以要把所在代码块的头尾一起带上
     private func touchedLines(_ sel: NSRange) -> ClosedRange<Int> {
         let last = lines.count - 1
-        let a = min(lineIndex(forCaret: min(sel.location, last > 0 ? NSMaxRange(lines[last].range) : 0)) ?? 0, last)
+        guard last >= 0 else { return 0...0 }
+        let a = min(lineIndex(forCaret: min(sel.location, NSMaxRange(lines[last].range))) ?? 0, last)
         let b = min(lineIndex(forCaret: max(0, NSMaxRange(sel) - 1)) ?? last, last)
-        return min(a, b)...max(a, b)
+        var low = min(a, b), high = max(a, b)
+        for i in low...high where lines[i].style.kind == .code || lines[i].style.kind == .codeFence {
+            low = min(low, codeBlockStart(i))
+            high = max(high, codeBlockEnd(i))
+        }
+        return low...high
     }
 
     private func hiddenRanges(_ line: Line) -> [NSRange] {
@@ -535,8 +542,15 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         return result
     }
 
-    /// 光标落在标记内部或紧贴左边界 → 显示;选区压到 → 显示
+    /// 光标落在标记内部或紧贴左边界 → 显示;选区压到 → 显示。
+    /// 围栏行跟着整个代码块走:光标在代码块里(含围栏行)就显示
     private func isRevealed(_ line: Line, _ sel: NSRange) -> Bool {
+        if line.style.kind == .codeFence, let i = lines.firstIndex(where: { $0.range.location == line.range.location }) {
+            let block = NSRange(location: lines[codeBlockStart(i)].range.location,
+                                length: NSMaxRange(lines[codeBlockEnd(i)].range) - lines[codeBlockStart(i)].range.location)
+            return NSIntersectionRange(sel, block).length > 0
+                || (sel.location >= block.location && sel.location <= NSMaxRange(block))
+        }
         for r in hiddenRanges(line) {
             if sel.length > 0 {
                 if NSIntersectionRange(sel, r).length > 0 { return true }
@@ -667,7 +681,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         let top = usedRect(of: first, lm: lm, in: storage)
         let bottom = usedRect(of: last, lm: lm, in: storage)
         // 围栏行隐藏时,代码块的上下留白从它自己占的那点高度里出
-        let topY = first.style.kind == .codeFence && !first.revealed ? top.maxY + 2.5 : top.minY - 1
+        let topY = first.style.kind == .codeFence && !first.revealed ? top.maxY + 5 : top.minY - 1
         let bottomY: CGFloat
         if last.style.kind == .codeFence {
             bottomY = last.revealed ? bottom.maxY + 1 : bottom.minY - 2.5

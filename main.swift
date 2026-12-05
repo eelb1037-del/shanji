@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 extension Notification.Name {
     static let shanjiToggleWindow = Notification.Name("shanji.toggleWindow")
     static let shanjiFocusEditor = Notification.Name("shanji.focusEditor")
+    static let shanjiOpenAppearance = Notification.Name("shanji.openAppearance")
 }
 
 @main
@@ -18,15 +19,31 @@ struct ShanjiApp: App {
     // 旧式 icns 在 macOS 26+ 会被系统管线加玻璃底板,只有运行时设置的
     // NSApplication.applicationIconImage 能按原始图稿渲染细边框八角。
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @StateObject private var settings = EditorSettings()
 
     var body: some Scene {
         Window("闪记", id: "main") {
             ContentView()
+                .environmentObject(settings)
         }
         .defaultSize(width: 1060, height: 680)
         // 与 md-reader 一致:无系统标题栏(等效 Electron 的 titleBarStyle: 'hiddenInset'),
         // 红绿灯悬浮在侧栏顶部拖动条上,窗口整体观感变薄
         .windowStyle(.hiddenTitleBar)
+        .commands {
+            // 系统默认的「格式」子菜单是富文本的加粗/斜体/下划线,这里是纯 Markdown,换成自己的
+            CommandGroup(replacing: .textFormatting) {
+                Button("加粗") { NoteEditorController.format("**") }.keyboardShortcut("b")
+                Button("斜体") { NoteEditorController.format("*") }.keyboardShortcut("i")
+                Button("行内代码") { NoteEditorController.format("`") }.keyboardShortcut("e")
+                Divider()
+                Button("删除线") { NoteEditorController.format("~~") }.keyboardShortcut("x", modifiers: [.command, .shift])
+            }
+            CommandGroup(replacing: .appSettings) {
+                Button("外观与字体…") { NotificationCenter.default.post(name: .shanjiOpenAppearance, object: nil) }
+                    .keyboardShortcut(",")
+            }
+        }
     }
 }
 
@@ -48,6 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         setupStatusBar()
         registerHotKey()
+        Snapshot.scheduleIfNeeded()
         NotificationCenter.default.addObserver(forName: .shanjiToggleWindow, object: nil, queue: .main) { [weak self] _ in
             self?.toggleMainWindow()
         }
@@ -123,6 +141,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct TopBandClickCatcher: NSViewRepresentable {
     var toolTip: String = ""
     var isEnabled: Bool = true
+    var onHover: (Bool) -> Void = { _ in }
+    var onPress: (Bool) -> Void = { _ in }
     var action: () -> Void
 
     func makeNSView(context: Context) -> NSView { Catcher() }
@@ -131,26 +151,79 @@ struct TopBandClickCatcher: NSViewRepresentable {
         c.action = action
         c.toolTip = toolTip
         c.isEnabled = isEnabled
+        c.onHover = onHover
+        c.onPress = onPress
     }
 
     final class Catcher: NSView {
         var action: () -> Void = {}
+        var onHover: (Bool) -> Void = { _ in }
+        var onPress: (Bool) -> Void = { _ in }
         var isEnabled = true
         private var pressing = false
+        private var tracking: NSTrackingArea?
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let tracking { removeTrackingArea(tracking) }
+            let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+            addTrackingArea(area)
+            tracking = area
+        }
+        override func mouseEntered(with event: NSEvent) { onHover(isEnabled) }
+        override func mouseExited(with event: NSEvent) { onHover(false) }
 
         // mouseUp 才触发且拖出取消,贴近平台按钮惯例
         override func hitTest(_ point: NSPoint) -> NSView? {
             (isEnabled && bounds.contains(point)) ? self : nil
         }
-        override func mouseDown(with event: NSEvent) { pressing = true }
+        override func mouseDown(with event: NSEvent) {
+            pressing = true
+            onPress(true)
+        }
         override func mouseDragged(with event: NSEvent) {
-            pressing = bounds.contains(convert(event.locationInWindow, from: nil))
+            let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+            onPress(pressing && inside)
         }
         override func mouseUp(with event: NSEvent) {
             let inside = bounds.contains(convert(event.locationInWindow, from: nil))
             if pressing && inside { action() }
             pressing = false
+            onPress(false)
         }
+    }
+}
+
+/// 顶栏按钮:热区里靠 AppKit 捕获层响应点击,同时带回悬停/按下的底色反馈
+struct ToolbarButton<Label: View>: View {
+    let toolTip: String
+    var isEnabled = true
+    var minWidth: CGFloat = 28
+    let action: () -> Void
+    @ViewBuilder let label: () -> Label
+    @State private var hovering = false
+    @State private var pressing = false
+
+    private var highlighted: Bool { isEnabled && (hovering || pressing) }
+
+    var body: some View {
+        label()
+            .frame(minWidth: minWidth)
+            .frame(height: 24)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.primary.opacity(pressing ? 0.18 : 0.08))
+                    .opacity(highlighted ? 1 : 0)
+            )
+            .opacity(isEnabled ? 1 : 0.35)
+            .overlay {
+                TopBandClickCatcher(
+                    toolTip: toolTip, isEnabled: isEnabled,
+                    onHover: { inside in withAnimation(.easeOut(duration: 0.12)) { hovering = inside } },
+                    onPress: { down in withAnimation(.easeOut(duration: 0.08)) { pressing = down } },
+                    action: action
+                )
+            }
     }
 }
 
@@ -246,27 +319,11 @@ private func installTitlebarStripCatcher(_ w: NSWindow) {
     frameView.addSubview(catcher)              // 最上层:标题栏容器会吞顶条点击,必须在它之上
 }
 
-// MARK: - 编辑区主题(参考 Bear / Typora 的暖纸排版)
-// 亮色=暖纸米白,深色=带温度的深墨;侧栏保持系统材质,形成层次对比
-extension Color {
-    static let shanjiEditorPaper = Color(nsColor: NSColor(name: "shanjiEditorPaper") { appearance in
-        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        return dark
-            ? NSColor(srgbRed: 0.106, green: 0.118, blue: 0.133, alpha: 1)   // 深墨 #1B1E22
-            : NSColor(srgbRed: 0.996, green: 0.980, blue: 0.945, alpha: 1)   // 暖纸 #FEFAF1
-    })
-
-    static let shanjiAccent = Color(nsColor: NSColor(name: "shanjiAccent") { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.84, green: 0.73, blue: 0.53, alpha: 1)
-            : NSColor(srgbRed: 0.49, green: 0.36, blue: 0.17, alpha: 1)
-    })
-}
-
 // MARK: - 根布局
 
 struct ContentView: View {
     @StateObject private var store = NoteStore()
+    @EnvironmentObject private var settings: EditorSettings
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -282,8 +339,12 @@ struct ContentView: View {
                 .ignoresSafeArea(edges: .top)
         }
         .frame(minWidth: 880, minHeight: 580)
-        .tint(.shanjiAccent)
+        .tint(Color(nsColor: settings.theme.accent))
         .background(WindowChrome(store: store))
+        .onAppear {
+            // 保存失败改用编辑区顶部的常驻横幅提醒(带「重试」「另存草稿」),不再弹挡住编辑器的模态框
+            store.showsSaveFailureAlert = false
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 // 切回前台:吸收外部编辑器对当前笔记的修改
@@ -299,6 +360,7 @@ struct ContentView: View {
 
 struct SidebarView: View {
     @ObservedObject var store: NoteStore
+    @EnvironmentObject private var settings: EditorSettings
     @FocusState private var searchFocused: Bool
 
     var body: some View {
@@ -366,12 +428,12 @@ struct SidebarView: View {
                                     .padding(.vertical, 4)
                                     .background(
                                         Capsule().fill(store.tagFilter == item.tag
-                                                       ? Color.shanjiAccent.opacity(0.17)
+                                                       ? Color(nsColor: settings.theme.accent).opacity(0.17)
                                                        : Color(nsColor: .controlBackgroundColor))
                                     )
                                     .overlay(
                                         Capsule().strokeBorder(store.tagFilter == item.tag
-                                                               ? Color.shanjiAccent.opacity(0.70)
+                                                               ? Color(nsColor: settings.theme.accent).opacity(0.70)
                                                                : Color(nsColor: .separatorColor),
                                                                lineWidth: 1)
                                     )
@@ -430,37 +492,50 @@ struct SidebarView: View {
 }
 
 struct NoteRow: View {
+    @EnvironmentObject private var settings: EditorSettings
     let note: Note
     var pinned: Bool = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 4) {
-                if pinned {
-                    Image(systemName: "pin.fill")
-                        .font(.system(size: 8, weight: .bold))
-                        .foregroundColor(.shanjiAccent)
+        // 左边固定一列时间,右边「标题 / 摘要 / 标签」逐行铺满,行内不留空洞
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(relativeDate(note.updatedAt))
+                .font(.system(size: 11))
+                .monospacedDigit()
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(width: 50, alignment: .leading)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    if pinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundColor(Color(nsColor: settings.theme.accent))
+                    }
+                    Text(note.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
                 }
-                Text(note.title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .lineLimit(1)
-            }
-            HStack(spacing: 6) {
-                Text(note.preview)
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                Text(relativeDate(note.updatedAt))
-                    .font(.system(size: 10))
-                    .foregroundColor(.secondary)
+                if !note.preview.isEmpty {
+                    Text(note.preview)
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                if !note.tags.isEmpty {
+                    Text(note.tags.prefix(4).map { "#\($0)" }.joined(separator: "  "))
+                        .font(.system(size: 10))
+                        .foregroundColor(Color(nsColor: settings.theme.accent))
+                        .lineLimit(1)
+                }
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 5)
     }
 }
 
-/// 列表时间:今天给时刻,昨天/一周内给相对,更久给日期(同年不带年份,跨年带)
+/// 列表时间:今天给时刻,昨天/一周内给相对,更久给日期(同年不带年份,跨年用紧凑写法)
 private let timeFormatter: DateFormatter = {
     let f = DateFormatter()
     f.dateFormat = "HH:mm"
@@ -472,8 +547,9 @@ private let shortDateFormatter: DateFormatter = {
     return f
 }()
 private let fullDateFormatter: DateFormatter = {
+    // 列表左侧只有 50pt 宽,跨年用紧凑写法
     let f = DateFormatter()
-    f.dateFormat = "yyyy年M月d日"
+    f.dateFormat = "yyyy/M/d"
     return f
 }()
 
@@ -493,20 +569,58 @@ func relativeDate(_ date: Date) -> String {
 
 struct EditorView: View {
     @ObservedObject var store: NoteStore
-    @FocusState private var editorFocused: Bool
+    @EnvironmentObject private var settings: EditorSettings
+    // 编辑器的焦点直接交给 AppKit 编辑器管(Binding),不走 SwiftUI 的 FocusState
+    @State private var editorFocused = false
     @State private var showHistory = false
     @State private var confirmDelete = false
+    @State private var showAppearance = false
+    /// 顶栏里短暂显示的状态(保存中、已保存、已导出…);出错的走常驻横幅
+    @State private var briefStatus = ""
+    @State private var briefStatusToken = 0
+
+    private var theme: EditorTheme { settings.theme }
+    private var secondaryColor: Color { Color(nsColor: theme.secondary) }
+
+    /// 出错类状态:常驻在编辑区顶部,直到下一次状态更新
+    private var alertStatus: String? { statusTone(store.saveStatus) == .alert ? store.saveStatus : nil }
+    /// 保存/恢复失败不能一键关掉,免得用户以为已经存上了
+    private var alertIsDismissible: Bool {
+        !(alertStatus ?? "").contains("失败") && !(alertStatus ?? "").contains("未能")
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             topBar
+            if let alertStatus {
+                statusBanner(alertStatus)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
             editorArea
-            statusBar
         }
-        .background(Color.shanjiEditorPaper)
+        .background(Color(nsColor: theme.background))
+        .animation(.easeInOut(duration: 0.18), value: alertStatus)
         // 无标题栏(navigationTitle 会生成隐式窗口工具栏,把内容压下 ~52pt,故去掉)
         .sheet(isPresented: $showHistory) {
             HistorySheet(store: store)
+        }
+        .sheet(isPresented: $showAppearance) {
+            if Snapshot.inlineSheet {
+                Color.clear      // 截图验证:面板铺在主窗口里(见下面的 overlay)
+            } else {
+                AppearanceSheet()
+                    .environmentObject(settings)
+            }
+        }
+        .overlay {
+            // 独立的面板窗口离屏画不出 SwiftUI 控件;验证面板布局时把它铺进主窗口再截
+            if showAppearance, Snapshot.inlineSheet {
+                AppearanceSheet()
+                    .fixedSize()
+                    .environmentObject(settings)
+                    .padding(28)
+                    .background(Color(nsColor: .windowBackgroundColor))
+            }
         }
         .confirmationDialog(
             "删除「\(store.currentNote?.title ?? "")」?",
@@ -517,75 +631,116 @@ struct EditorView: View {
         } message: {
             Text("可以在废纸篓里找回。")
         }
+        .onChange(of: store.draft) { _, _ in store.scheduleSave() }
+        .onChange(of: store.saveStatus) { _, status in
+            // 正常流程的提示只在顶栏停留两秒多;「已打开」不打扰;出错的由横幅常驻
+            switch statusTone(status) {
+            case .alert, .silent:
+                withAnimation { briefStatus = "" }
+            case .brief:
+                briefStatus = status
+                briefStatusToken += 1
+                let token = briefStatusToken
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+                    if token == briefStatusToken { withAnimation { briefStatus = "" } }
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .shanjiOpenAppearance)) { _ in showAppearance = true }
     }
 
     private var topBar: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 8) {
             if let tags = store.currentNote?.tags, !tags.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
                         ForEach(tags, id: \.self) { t in
                             Text("#\(t)")
                                 .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(secondaryColor)
                         }
                     }
                 }
             }
             Spacer(minLength: 0)
-            // 保留 AppKit 捕获层，覆盖隐藏标题栏里的点击热区。
-            Button {
-                createNote()
-            } label: {
+            if store.isCurrentNoteEditable {
+                Text("\(store.draft.count) 字")
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(secondaryColor)
+            }
+            if !briefStatus.isEmpty {
+                Text(briefStatus)
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(secondaryColor)
+                    .lineLimit(1)
+                    .transition(.opacity)
+            }
+            ToolbarButton(toolTip: "新建笔记 (⌘N)", minWidth: 50) { createNote() } label: {
                 Label("新建", systemImage: "plus")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color.shanjiAccent)
-                    .frame(minHeight: 24)
-                    .contentShape(Rectangle())
+                    .foregroundStyle(Color(nsColor: theme.accent))
             }
-            .buttonStyle(.plain)
-            .help("新建笔记 (⌘N)")
-            .keyboardShortcut("n", modifiers: .command)
-            .overlay(TopBandClickCatcher(toolTip: "新建笔记 (⌘N)") { createNote() })
-
-            Button {
-                showHistory = true
-            } label: {
+            ToolbarButton(toolTip: "历史版本", isEnabled: store.isCurrentNoteEditable) { showHistory = true } label: {
                 Image(systemName: "clock.arrow.circlepath")
-                    .frame(width: 24, height: 24)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(secondaryColor)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("历史版本")
-            .help("历史版本")
-            .overlay(TopBandClickCatcher(toolTip: "历史版本", isEnabled: store.isCurrentNoteEditable) { showHistory = true })
-            .disabled(!store.isCurrentNoteEditable)
-
-            let commands = moreCommands
-            Menu {
-                ForEach(commands.indices, id: \.self) { i in
-                    let command = commands[i]
-                    if command.key == "r" {
-                        Button(command.title, action: command.action)
-                            .keyboardShortcut("r", modifiers: [.command, .option])
-                    } else {
-                        Button(command.title, role: command.role, action: command.action)
-                    }
-                }
-            } label: {
+            ToolbarButton(toolTip: "更多") { presentMoreMenu() } label: {
                 Image(systemName: "ellipsis")
-                    .frame(width: 24, height: 24)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(secondaryColor)
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityLabel("更多")
-            .help("更多")
-            .overlay(TopBandClickCatcher(toolTip: "更多") { presentMoreMenu() })
         }
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 22)
+        .padding(.horizontal, 18)
         .padding(.top, 8)
         .frame(height: 46)
+    }
+
+    /// 出错或需要用户处理的状态:常驻横幅。保存失败给「重试」,草稿与磁盘不一致给「另存草稿」
+    private func statusBanner(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+            Text(message)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if store.canSaveDraftCopy {
+                Button("另存草稿") { store.saveDraftCopy() }
+                    .buttonStyle(.link)
+                    .help("把当前草稿另存为新笔记,原笔记保持不变")
+                    // 横幅顶部在系统标题栏热区里:叠一层捕获器才点得动
+                    .overlay(TopBandClickCatcher(toolTip: "把当前草稿另存为新笔记,原笔记保持不变") { store.saveDraftCopy() })
+            }
+            if message.contains("失败"), store.isCurrentNoteEditable {
+                Button("重试") { store.flushPendingSave() }
+                    .buttonStyle(.link)
+                    .overlay(TopBandClickCatcher(toolTip: "再试一次保存") { store.flushPendingSave() })
+            }
+            if alertIsDismissible {
+                Button { store.saveStatus = "" } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(secondaryColor)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help("知道了")
+                .overlay(TopBandClickCatcher(toolTip: "知道了") { store.saveStatus = "" })
+            }
+        }
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(Color(nsColor: theme.warning))
+        .padding(.leading, 22)
+        .padding(.trailing, 14)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: theme.warning).opacity(0.10))
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color(nsColor: theme.warning).opacity(0.18)).frame(height: 0.5)
+        }
+        .accessibilityIdentifier("statusBanner")
     }
 
     private func createNote() {
@@ -596,36 +751,30 @@ struct EditorView: View {
     private var editorArea: some View {
         ZStack(alignment: .topLeading) {
             if store.currentNote != nil {
-                TextEditor(text: $store.draft)
-                    .font(.system(size: 16, design: .rounded))   // 拉丁字母圆润体(中文落回苹方)
-                    .lineSpacing(7)                              // Bear 式舒适行距
-                    .scrollContentBackground(.hidden)            // 露出暖纸主题底色
-                    .focused($editorFocused)
-                    .disabled(!store.isCurrentNoteEditable)
-                    .onChange(of: store.draft) { _, _ in store.scheduleSave() }
-                if store.draft.isEmpty && store.isCurrentNoteEditable {
-                    Text("开始输入…\n第一行会作为标题,正文里写 #标签 可以归类")
-                        .font(.system(size: 16, design: .rounded))
-                        .foregroundColor(.secondary.opacity(0.55))
-                        .lineSpacing(7)
-                        .padding(.leading, 5)
-                        .allowsHitTesting(false)
-                }
+                NoteEditor(
+                    text: $store.draft,
+                    isFocused: $editorFocused,
+                    settings: settings,
+                    isEnabled: store.isCurrentNoteEditable,
+                    placeholder: store.isCurrentNoteEditable ? "开始输入…\n第一行会作为标题,正文里写 #标签 可以归类" : ""
+                )
+                // 切换笔记时整个编辑器重建:撤销栈清空、回到顶部
+                .id(store.selectedId)
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: "tray")
                         .font(.system(size: 30))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(secondaryColor)
                     Text("选择左侧笔记,或新建一条")
                         .font(.system(size: 13))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(secondaryColor)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .frame(maxWidth: 720, maxHeight: .infinity)
         .padding(.horizontal, 36)
-        .padding(.top, 18)
+        .padding(.top, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             if store.currentNote != nil {
@@ -637,31 +786,15 @@ struct EditorView: View {
             DispatchQueue.main.async { editorFocused = true }
         }
         .background {
-            Button("保存") { store.flushPendingSave() }
-                .keyboardShortcut("s", modifiers: .command)
-                .opacity(0)
-                .frame(width: 0, height: 0)
-        }
-    }
-
-    private var statusBar: some View {
-        HStack {
-            Text(store.saveStatus)
-                .lineLimit(1)
-                .help(store.saveStatus)
-            if store.canSaveDraftCopy {
-                Button("另存草稿") { store.saveDraftCopy() }
-                    .buttonStyle(.link)
+            // 快捷键入口:顶栏按钮在系统热区里收不到 SwiftUI 的按键等价,这里统一挂
+            Group {
+                Button("保存") { store.flushPendingSave() }.keyboardShortcut("s", modifiers: .command)
+                Button("新建") { createNote() }.keyboardShortcut("n", modifiers: .command)
+                Button("随机回顾") { store.reviewRandom() }.keyboardShortcut("r", modifiers: [.command, .option])
             }
-            Spacer()
-            if store.isCurrentNoteEditable {
-                Text("\(store.draft.count) 字").monospacedDigit()
-            }
+            .opacity(0)
+            .frame(width: 0, height: 0)
         }
-        .font(.system(size: 11))
-        .foregroundColor(.secondary)
-        .padding(.horizontal, 22)
-        .padding(.vertical, 8)
     }
 
     private func presentMoreMenu() {
@@ -699,6 +832,7 @@ struct EditorView: View {
 
     private var moreCommands: [(title: String, key: String, role: ButtonRole?, action: () -> Void)] {
         var commands: [(String, String, ButtonRole?, () -> Void)] = []
+        commands.append(("外观与字体…", "", nil, { showAppearance = true }))
         if !store.notes.isEmpty {
             commands.append(("随机回顾", "r", nil, { store.reviewRandom() }))
         }
@@ -728,6 +862,72 @@ struct EditorView: View {
             store.exportBackup(to: url) { ok in
                 store.saveStatus = ok ? "已备份 \(clockString(Date()))" : "备份失败"
             }
+        }
+    }
+}
+
+// MARK: - 外观与字体
+
+struct AppearanceSheet: View {
+    @EnvironmentObject private var settings: EditorSettings
+    @Environment(\.dismiss) private var dismiss
+
+    /// 预览用的示例:把标题、清单、强调、代码、引用都带上
+    private static let sample = """
+    周会记录 #工作
+
+    今天把**发布流程**过了一遍,`灰度`先上。
+    - [x] 整理需求
+    - [ ] 约运维确认时间
+    > 上线前记得通知客服。
+    """
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("外观与字体")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Button("完成") { dismiss() }
+            }
+            // 预览用的就是编辑器本体,所见即所得
+            NoteEditor(text: .constant(Self.sample), isFocused: .constant(false), settings: settings, isEnabled: false)
+                .frame(height: 196)
+                .background(Color(nsColor: settings.theme.background))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                )
+            Picker("主题", selection: $settings.themeID) {
+                ForEach(EditorTheme.all) { theme in Text(theme.name).tag(theme.id) }
+            }
+            .pickerStyle(.segmented)
+            Picker("字体", selection: $settings.fontID) {
+                ForEach(NoteFont.allCases) { font in Text(font.name).tag(font.id) }
+            }
+            .pickerStyle(.segmented)
+            sliderRow("字号", value: $settings.fontSize, range: EditorSettings.sizeRange)
+            sliderRow("行距", value: $settings.lineSpacing, range: EditorSettings.spacingRange)
+            Text("改动即时生效,自动记住。")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+        .padding(20)
+        .frame(width: 500)
+    }
+
+    private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
+        HStack(spacing: 12) {
+            Text(title)
+                .font(.system(size: 12))
+                .frame(width: 32, alignment: .leading)
+            Slider(value: value, in: range, step: 1)
+            Text("\(Int(value.wrappedValue))")
+                .font(.system(size: 12))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(width: 22)
         }
     }
 }

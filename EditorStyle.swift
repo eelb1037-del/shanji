@@ -148,8 +148,9 @@ enum MarkdownParser {
         let indent = spaces.firstMatch(in: text, range: style.range)?.range.length ?? 0
         let body = s.substring(from: indent)
         if isFence(body.trimmingCharacters(in: .whitespaces)) {
+            // 整行是可隐藏的标记:光标不在这个代码块里就收起,进入代码块才显示
             style.kind = .codeFence
-            style.dimMarks = [style.range]
+            style.hiddenMarks = [style.range]
             return style
         }
 

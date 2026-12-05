@@ -327,8 +327,9 @@ struct RunTests {
         check(MarkdownParser.line("---", isTitle: false).kind == .rule
               && MarkdownParser.line("* * *", isTitle: false).kind == .rule
               && MarkdownParser.line("- - -", isTitle: false).kind == .rule, "解析:分隔线")
-        check(MarkdownParser.line("```swift", isTitle: false).kind == .codeFence
-              && MarkdownParser.line("~~~", isTitle: false).kind == .codeFence, "解析:代码围栏")
+        let fence = MarkdownParser.line("```swift", isTitle: false)
+        check(fence.kind == .codeFence && eq(fence.hiddenMarks[0], 0, 8)
+              && MarkdownParser.line("~~~", isTitle: false).kind == .codeFence, "解析:代码围栏(整行可隐藏)")
         check(MarkdownParser.line("- [x] done", isTitle: true).kind == .checklist(checked: true), "解析:清单行不当标题放大")
         check(MarkdownParser.line("> 引用开头", isTitle: true).kind == .quote, "解析:引用行不当标题放大")
         check(MarkdownParser.line("a-b 不是列表", isTitle: false).kind == .plain, "解析:行中短横不是列表")
@@ -618,7 +619,16 @@ struct RunTests {
         // 增量重排
         doc = "```\ncode\n```\n之后的正文\n更多"
         load(doc)
-        check(!isHidden(0) && !isHidden(5) && !isHidden(13), "编辑器:围栏收起,代码与正文正常", { "" })
+        check(isHidden(0) && isHidden(2) && isHidden(10) && !isHidden(5) && !isHidden(13), "编辑器:光标不在代码块里,围栏收起", { "" })
+        tv.setSelectedRange(NSRange(location: 6, length: 0))
+        settle()
+        check(!isHidden(0) && !isHidden(10), "编辑器:光标进到代码块里,围栏显示", { "" })
+        tv.setSelectedRange(NSRange(location: 3, length: 0))
+        settle()
+        check(!isHidden(0) && !isHidden(10), "编辑器:光标在围栏行上,围栏显示", { "" })
+        tv.setSelectedRange(NSRange(location: 14, length: 0))
+        settle()
+        check(isHidden(0) && isHidden(10), "编辑器:光标离开代码块,围栏重新收起", { "" })
         let bodyFont = font(ns(doc).range(of: "之后").location)
         check(font(5).fontName != bodyFont.fontName, "编辑器:代码块用等宽字体", { "" })
         tv.setSelectedRange(NSRange(location: 4, length: 0))
