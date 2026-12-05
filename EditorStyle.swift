@@ -269,17 +269,20 @@ extension NSColor {
 }
 
 struct Palette {
-    var background: NSColor     // 纸面
+    var background: NSColor     // 纸面(编辑区)
+    var sidebar: NSColor        // 侧栏整列的底色
+    var surface: NSColor        // 侧栏里的输入框、标签胶囊
     var text: NSColor           // 正文
     var secondary: NSColor      // 次要信息、标记
-    var accent: NSColor         // 强调色(光标、圆点、勾选)
+    var accent: NSColor         // 强调色(光标、圆点、勾选、链接按钮)
     var link: NSColor
     var codeBackground: NSColor
     var rule: NSColor
     var warning: NSColor
 }
 
-/// 一套主题 = 亮色 + 深色两套色板,跟随系统外观切换
+/// 一套主题 = 亮色 + 深色两套色板,跟随系统外观切换。
+/// 四套主题的纸面、墨色、强调色整套一起变,换主题时整个窗口的气质都不同。
 struct EditorTheme: Identifiable {
     let id: String
     let name: String
@@ -300,6 +303,8 @@ struct EditorTheme: Identifiable {
 
     // 以下都是随系统外观自动解析的颜色
     var background: NSColor { named("background", \.background) }
+    var sidebar: NSColor { named("sidebar", \.sidebar) }
+    var surface: NSColor { named("surface", \.surface) }
     var text: NSColor { named("text", \.text) }
     var secondary: NSColor { named("secondary", \.secondary) }
     var accent: NSColor { named("accent", \.accent) }
@@ -316,43 +321,56 @@ struct EditorTheme: Identifiable {
 }
 
 extension EditorTheme {
+    /// 约束(有测试守着):正文与纸面对比度 ≥ 7,次要文字和强调色 ≥ 4.5(它们会用在 10~12pt 的小字上)
     static let all: [EditorTheme] = [
+        // 暖纸:米色纸面 + 沙色侧栏 + 褐墨 + 琥珀强调,像牛皮纸文具
         EditorTheme(id: "paper", name: "暖纸",
-                    light: Palette(background: NSColor(hex: 0xFEFAF1), text: NSColor(hex: 0x2C2620),
-                                   secondary: NSColor(hex: 0x8A8073), accent: NSColor(hex: 0x7D5C2B),
-                                   link: NSColor(hex: 0x3E6B8E), codeBackground: NSColor(hex: 0x7D5C2B, alpha: 0.10),
-                                   rule: NSColor(hex: 0x2C2620, alpha: 0.14), warning: NSColor(hex: 0xB3402E)),
-                    dark: Palette(background: NSColor(hex: 0x1B1E22), text: NSColor(hex: 0xECE7DF),
-                                  secondary: NSColor(hex: 0x9A958C), accent: NSColor(hex: 0xD6BA87),
-                                  link: NSColor(hex: 0x86B7D8), codeBackground: NSColor(hex: 0xD6BA87, alpha: 0.12),
-                                  rule: NSColor(hex: 0xECE7DF, alpha: 0.16), warning: NSColor(hex: 0xF0907E))),
+                    light: Palette(background: NSColor(hex: 0xFBF2E0), sidebar: NSColor(hex: 0xF0E2C8),
+                                   surface: NSColor(hex: 0xFFFDF7), text: NSColor(hex: 0x2F2318),
+                                   secondary: NSColor(hex: 0x77654F), accent: NSColor(hex: 0x9A5B0C),
+                                   link: NSColor(hex: 0x2F6E9E), codeBackground: NSColor(hex: 0x9A5B0C, alpha: 0.12),
+                                   rule: NSColor(hex: 0x2F2318, alpha: 0.14), warning: NSColor(hex: 0xB3402E)),
+                    dark: Palette(background: NSColor(hex: 0x211C16), sidebar: NSColor(hex: 0x17130E),
+                                  surface: NSColor(hex: 0x2B251E), text: NSColor(hex: 0xF0E6D6),
+                                  secondary: NSColor(hex: 0xA89984), accent: NSColor(hex: 0xE8B04B),
+                                  link: NSColor(hex: 0x8FC1E3), codeBackground: NSColor(hex: 0xE8B04B, alpha: 0.13),
+                                  rule: NSColor(hex: 0xF0E6D6, alpha: 0.16), warning: NSColor(hex: 0xF0907E))),
+        // 纯净:纯白纸面 + 冷灰侧栏 + 黑墨 + 宝蓝强调,最接近系统原生
         EditorTheme(id: "clean", name: "纯净",
-                    light: Palette(background: NSColor(hex: 0xFFFFFF), text: NSColor(hex: 0x1D1D1F),
-                                   secondary: NSColor(hex: 0x86868B), accent: NSColor(hex: 0x0A7AFF),
-                                   link: NSColor(hex: 0x0A7AFF), codeBackground: NSColor(hex: 0x000000, alpha: 0.055),
+                    light: Palette(background: NSColor(hex: 0xFFFFFF), sidebar: NSColor(hex: 0xF1F2F4),
+                                   surface: NSColor(hex: 0xFFFFFF), text: NSColor(hex: 0x1D1D1F),
+                                   secondary: NSColor(hex: 0x6E6E73), accent: NSColor(hex: 0x0071E3),
+                                   link: NSColor(hex: 0x0071E3), codeBackground: NSColor(hex: 0x000000, alpha: 0.055),
                                    rule: NSColor(hex: 0x000000, alpha: 0.12), warning: NSColor(hex: 0xD70015)),
-                    dark: Palette(background: NSColor(hex: 0x1E1E20), text: NSColor(hex: 0xF5F5F7),
-                                  secondary: NSColor(hex: 0x98989D), accent: NSColor(hex: 0x409CFF),
-                                  link: NSColor(hex: 0x409CFF), codeBackground: NSColor(hex: 0xFFFFFF, alpha: 0.08),
+                    dark: Palette(background: NSColor(hex: 0x1C1C1E), sidebar: NSColor(hex: 0x131315),
+                                  surface: NSColor(hex: 0x242426), text: NSColor(hex: 0xF5F5F7),
+                                  secondary: NSColor(hex: 0xA1A1A6), accent: NSColor(hex: 0x409CFF),
+                                  link: NSColor(hex: 0x6FB8FF), codeBackground: NSColor(hex: 0xFFFFFF, alpha: 0.08),
                                   rule: NSColor(hex: 0xFFFFFF, alpha: 0.14), warning: NSColor(hex: 0xFF6961))),
+        // 青竹:青瓷色纸面 + 深艾灰侧栏 + 墨绿正文 + 翡翠强调
         EditorTheme(id: "sage", name: "青竹",
-                    light: Palette(background: NSColor(hex: 0xF2F5F0), text: NSColor(hex: 0x243029),
-                                   secondary: NSColor(hex: 0x74817A), accent: NSColor(hex: 0x2E7D5B),
-                                   link: NSColor(hex: 0x2C6E8F), codeBackground: NSColor(hex: 0x2E7D5B, alpha: 0.10),
-                                   rule: NSColor(hex: 0x243029, alpha: 0.13), warning: NSColor(hex: 0xB5472F)),
-                    dark: Palette(background: NSColor(hex: 0x151B18), text: NSColor(hex: 0xE2EAE4),
-                                  secondary: NSColor(hex: 0x8D9A91), accent: NSColor(hex: 0x7FC7A4),
-                                  link: NSColor(hex: 0x7FB6D5), codeBackground: NSColor(hex: 0x7FC7A4, alpha: 0.12),
-                                  rule: NSColor(hex: 0xE2EAE4, alpha: 0.14), warning: NSColor(hex: 0xF39C84))),
+                    light: Palette(background: NSColor(hex: 0xEAF2E9), sidebar: NSColor(hex: 0xD9E7D8),
+                                   surface: NSColor(hex: 0xF6FAF5), text: NSColor(hex: 0x1F2E24),
+                                   secondary: NSColor(hex: 0x58695E), accent: NSColor(hex: 0x17754C),
+                                   link: NSColor(hex: 0x2D6F9E), codeBackground: NSColor(hex: 0x17754C, alpha: 0.12),
+                                   rule: NSColor(hex: 0x1F2E24, alpha: 0.13), warning: NSColor(hex: 0xB5472F)),
+                    dark: Palette(background: NSColor(hex: 0x141F18), sidebar: NSColor(hex: 0x0E1611),
+                                  surface: NSColor(hex: 0x1C2921), text: NSColor(hex: 0xE4EFE6),
+                                  secondary: NSColor(hex: 0x93A79A), accent: NSColor(hex: 0x6FD0A0),
+                                  link: NSColor(hex: 0x8CC9E8), codeBackground: NSColor(hex: 0x6FD0A0, alpha: 0.13),
+                                  rule: NSColor(hex: 0xE4EFE6, alpha: 0.14), warning: NSColor(hex: 0xF39C84))),
+        // 黑白:纯黑纯白 + 一点朱砂红,链接也不上色
         EditorTheme(id: "mono", name: "黑白",
-                    light: Palette(background: NSColor(hex: 0xFFFFFF), text: NSColor(hex: 0x111111),
-                                   secondary: NSColor(hex: 0x8E8E93), accent: NSColor(hex: 0xD9645A),
-                                   link: NSColor(hex: 0x2F6FB8), codeBackground: NSColor(hex: 0x000000, alpha: 0.06),
+                    light: Palette(background: NSColor(hex: 0xFFFFFF), sidebar: NSColor(hex: 0xE9E9E9),
+                                   surface: NSColor(hex: 0xFFFFFF), text: NSColor(hex: 0x111111),
+                                   secondary: NSColor(hex: 0x6B6B6B), accent: NSColor(hex: 0xD93A2B),
+                                   link: NSColor(hex: 0x111111), codeBackground: NSColor(hex: 0x000000, alpha: 0.06),
                                    rule: NSColor(hex: 0x000000, alpha: 0.14), warning: NSColor(hex: 0xC23B2E)),
-                    dark: Palette(background: NSColor(hex: 0x000000), text: NSColor(hex: 0xEAEAEA),
-                                  secondary: NSColor(hex: 0x8A8A8E), accent: NSColor(hex: 0xFF8A7A),
-                                  link: NSColor(hex: 0x8AB4F8), codeBackground: NSColor(hex: 0xFFFFFF, alpha: 0.09),
-                                  rule: NSColor(hex: 0xFFFFFF, alpha: 0.18), warning: NSColor(hex: 0xFF8A7A))),
+                    dark: Palette(background: NSColor(hex: 0x000000), sidebar: NSColor(hex: 0x0C0C0C),
+                                  surface: NSColor(hex: 0x161616), text: NSColor(hex: 0xEDEDED),
+                                  secondary: NSColor(hex: 0x9A9A9A), accent: NSColor(hex: 0xFF6A57),
+                                  link: NSColor(hex: 0xEDEDED), codeBackground: NSColor(hex: 0xFFFFFF, alpha: 0.09),
+                                  rule: NSColor(hex: 0xFFFFFF, alpha: 0.18), warning: NSColor(hex: 0xFF6A57))),
     ]
 }
 

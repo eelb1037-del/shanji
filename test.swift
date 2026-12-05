@@ -409,9 +409,11 @@ struct RunTests {
         var contrastOK = true
         for t in EditorTheme.all {
             for p in [t.light, t.dark] {
+                // 次要文字和强调色会用在 10~12pt 的小字上,按正文的标准要求 4.5
                 contrastOK = contrastOK && Self.contrastRatio(p.background, p.text) >= 7
-                    && Self.contrastRatio(p.background, p.accent) >= 3
-                    && Self.contrastRatio(p.background, p.secondary) >= 3
+                    && Self.contrastRatio(p.background, p.accent) >= 4.5
+                    && Self.contrastRatio(p.background, p.secondary) >= 4.5
+                    && Self.contrastRatio(p.sidebar, p.text) >= 4.5
             }
         }
         check(contrastOK, "外观:四套主题文字与背景对比度达标")

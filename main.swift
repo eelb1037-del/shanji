@@ -362,6 +362,7 @@ struct SidebarView: View {
     @ObservedObject var store: NoteStore
     @EnvironmentObject private var settings: EditorSettings
     @FocusState private var searchFocused: Bool
+    private var theme: EditorTheme { settings.theme }
 
     var body: some View {
         // 一次过滤,置顶/普通/空态共用(N5:避免每帧算三遍)
@@ -401,10 +402,10 @@ struct SidebarView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(Color(nsColor: .controlBackgroundColor))
+            .background(Color(nsColor: theme.surface))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                    .strokeBorder(Color(nsColor: theme.rule), lineWidth: 1)
             )
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .padding(.horizontal, 12)
@@ -429,12 +430,12 @@ struct SidebarView: View {
                                     .background(
                                         Capsule().fill(store.tagFilter == item.tag
                                                        ? Color(nsColor: settings.theme.accent).opacity(0.17)
-                                                       : Color(nsColor: .controlBackgroundColor))
+                                                       : Color(nsColor: theme.surface))
                                     )
                                     .overlay(
                                         Capsule().strokeBorder(store.tagFilter == item.tag
                                                                ? Color(nsColor: settings.theme.accent).opacity(0.70)
-                                                               : Color(nsColor: .separatorColor),
+                                                               : Color(nsColor: theme.rule),
                                                                lineWidth: 1)
                                     )
                             }
@@ -468,6 +469,7 @@ struct SidebarView: View {
                 }
             }
             .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)      // 列表自己不画系统底色,露出主题的侧栏色
             .overlay {
                 if visible.isEmpty {
                     Text(store.query.isEmpty && store.tagFilter == nil ? "还没有笔记\n按 ⌘N 开始记录" : "没有匹配的笔记")
@@ -478,6 +480,8 @@ struct SidebarView: View {
                 }
             }
         }
+        // 主题铺满整列(连标题条一起),不然顶部 38pt 还是系统材质,侧栏会分成两截颜色
+        .background(Color(nsColor: theme.sidebar).ignoresSafeArea())
     }
 
     private func rowMenu(_ note: Note, pinned: Bool) -> some View {

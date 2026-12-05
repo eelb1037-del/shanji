@@ -112,8 +112,9 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
     private var paletteKey = ""
     /// 当前外观下的具体颜色。文本属性里不能放随系统切换的动态颜色:
     /// 那样 TextKit 会把汉字排成零宽(实测),英文却正常,很隐蔽
-    private(set) var colors = ResolvedColors(Palette(background: .black, text: .black, secondary: .black, accent: .black,
-                                                      link: .black, codeBackground: .black, rule: .black, warning: .black))
+    private(set) var colors = ResolvedColors(Palette(background: .black, sidebar: .black, surface: .black, text: .black,
+                                                      secondary: .black, accent: .black, link: .black, codeBackground: .black,
+                                                      rule: .black, warning: .black))
     private var fontCache: [String: NSFont] = [:]
     private var paraCache: [String: NSParagraphStyle] = [:]
 
