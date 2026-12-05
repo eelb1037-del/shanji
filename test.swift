@@ -35,12 +35,8 @@ struct RunTests {
         let fm = FileManager.default
         let dir = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("shanji-test-\(UUID().uuidString)", isDirectory: true)
-        let suite = "shanji-test-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer {
-            try? fm.removeItem(at: dir)
-            defaults.removePersistentDomain(forName: suite)
-        }
+        let defaults = MemoryDefaults()
+        defer { try? fm.removeItem(at: dir) }
 
         // 1) 纯文本工具
         check(extractTags(from: "记录 #工作 与 #生活,再来一个 #工作,以及 #todo-2") == ["工作", "生活", "todo-2"],
@@ -389,9 +385,7 @@ struct RunTests {
               && statusTone("已恢复") == .brief, "状态:失败类常驻,其余短暂显示")
 
         // 20) 外观设置:默认值、持久化、非法值回退
-        let lookSuite = "shanji-look-\(UUID().uuidString)"
-        let lookDefaults = UserDefaults(suiteName: lookSuite)!
-        defer { lookDefaults.removePersistentDomain(forName: lookSuite) }
+        let lookDefaults = MemoryDefaults()
         let look = EditorSettings(defaults: lookDefaults)
         check(look.themeID == "paper" && look.fontID == NoteFont.rounded.rawValue && look.fontSize == 16
               && look.lineSpacing == 7 && EditorTheme.all.count == 4, "外观:默认暖纸/圆润/16/7")
@@ -449,9 +443,7 @@ struct RunTests {
         func esc(_ s: String) -> String { s.replacingOccurrences(of: "\n", with: "⏎") }
         final class Box { var text = ""; var focus = false }
 
-        let suite = "shanji-editor-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = MemoryDefaults()
         let c = NoteEditorController(settings: EditorSettings(defaults: defaults))
         let win = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 640, height: 500), styleMask: [.borderless],
                            backing: .buffered, defer: false)
@@ -682,4 +674,18 @@ struct RunTests {
         let la = luminance(a), lb = luminance(b)
         return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
     }
+}
+
+/// 只存内存的 UserDefaults:测试不往 ~/Library/Preferences 里留 plist。
+/// 正式的 suite 一经写入,cfprefsd 就会落盘;removePersistentDomain 之后磁盘上也只剩一个空壳文件。
+final class MemoryDefaults: UserDefaults {
+    private var values: [String: Any] = [:]
+
+    override func object(forKey defaultName: String) -> Any? { values[defaultName] }
+    override func string(forKey defaultName: String) -> String? { values[defaultName] as? String }
+    override func set(_ value: Any?, forKey defaultName: String) { values[defaultName] = value }
+    override func set(_ value: Double, forKey defaultName: String) { values[defaultName] = value }
+    override func set(_ value: Int, forKey defaultName: String) { values[defaultName] = value }
+    override func set(_ value: Bool, forKey defaultName: String) { values[defaultName] = value }
+    override func removeObject(forKey defaultName: String) { values[defaultName] = nil }
 }
