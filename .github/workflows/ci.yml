@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: macos-latest
+    # 编辑器行为测试要开离屏窗口;万一 CI 的图形环境不同导致卡住,别空跑几小时
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
