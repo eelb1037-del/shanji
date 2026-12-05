@@ -3,6 +3,7 @@
 
 import Foundation
 import AppKit
+import SwiftUI
 
 @main
 struct RunTests {
@@ -316,17 +317,20 @@ struct RunTests {
         let bu = MarkdownParser.line("* 事项", isTitle: false)
         check(bu.kind == .bullet && eq(bu.hiddenMarks[0], 0, 2) && bu.prefix == "* ", "解析:无序列表")
         let nu = MarkdownParser.line("1. 第一", isTitle: false)
-        check(nu.kind == .numbered(1) && nu.hangIndentAt == 3 && nu.prefix == "1. ", "解析:有序列表")
+        check(nu.kind == .numbered(1) && nu.hangIndentAt == 3 && nu.prefix == "1. "
+              && eq(nu.hiddenMarks[0], 0, 3), "解析:有序列表")
         let ind = MarkdownParser.line("    - 缩进项", isTitle: false)
-        check(ind.kind == .bullet && ind.hiddenMarks[0].location == 4, "解析:列表前有缩进")
-        let qt = MarkdownParser.line("> 引用", isTitle: false)
-        check(qt.kind == .quote && eq(qt.dimMarks[0], 0, 1), "解析:引用")
+        check(ind.kind == .bullet && eq(ind.hiddenMarks[0], 0, 6) && ind.leading == "    "
+              && ind.hangIndentAt == 6, "解析:列表前有缩进(缩进随前缀一起隐藏)")
+        let qt = MarkdownParser.line("  > 引用", isTitle: false)
+        check(qt.kind == .quote && eq(qt.hiddenMarks[0], 0, 4) && qt.prefix == "> ", "解析:引用")
         check(MarkdownParser.line("---", isTitle: false).kind == .rule
               && MarkdownParser.line("* * *", isTitle: false).kind == .rule
               && MarkdownParser.line("- - -", isTitle: false).kind == .rule, "解析:分隔线")
         check(MarkdownParser.line("```swift", isTitle: false).kind == .codeFence
               && MarkdownParser.line("~~~", isTitle: false).kind == .codeFence, "解析:代码围栏")
         check(MarkdownParser.line("- [x] done", isTitle: true).kind == .checklist(checked: true), "解析:清单行不当标题放大")
+        check(MarkdownParser.line("> 引用开头", isTitle: true).kind == .quote, "解析:引用行不当标题放大")
         check(MarkdownParser.line("a-b 不是列表", isTitle: false).kind == .plain, "解析:行中短横不是列表")
 
         func kinds(_ s: String) -> [String] {
@@ -348,6 +352,11 @@ struct RunTests {
               "行内:裸链接自动识别")
         check(kinds("`**a**`") == ["code"], "行内:代码里的星号不当加粗")
         check(kinds("a*b*c 2*3*4") == [], "行内:夹在文字/数字间的星号不当斜体")
+        let zhBold = MarkdownParser.inline("这是**重点**内容")
+        check(zhBold.count == 1 && zhBold[0].kind == .bold && eq(zhBold[0].range, 2, 6), "行内:汉字之间紧贴的加粗也算")
+        let zhItalic = MarkdownParser.inline("中文*斜体*中文")
+        check(zhItalic.count == 1 && zhItalic[0].kind == .italic && eq(zhItalic[0].range, 2, 4), "行内:汉字之间紧贴的斜体也算")
+        check(kinds("snake_case_name 和 file_name_v2") == [], "行内:拉丁词内的下划线不当斜体")
         check(kinds("普通文字,没有标记") == [] && kinds("一句带句号的话.") == [], "行内:普通文本无样式")
 
         let doc = "\n\n  标题  \n正文\n```js\ncode\n```\n- [ ] 事项\n"
@@ -403,6 +412,17 @@ struct RunTests {
         }
         check(contrastOK, "外观:四套主题文字与背景对比度达标")
 
+        // 21) 编辑器行为(离屏窗口里用程序模拟按键/点击;不依赖真实鼠标键盘)
+        runEditorBehaviorTests(check: { cond, name, actual in
+            if cond {
+                passed += 1
+                log("  ✓ \(name)")
+            } else {
+                failures.append(name)
+                log("  ❌ \(name)  实际: \(actual())")
+            }
+        })
+
         if failures.isEmpty {
             print("✅ 全部 \(passed) 项测试通过")
         } else {
@@ -410,6 +430,228 @@ struct RunTests {
             for f in failures { print("   - \(f)") }
             exit(1)
         }
+    }
+
+    /// 编辑器行为:回车续行、勾选框、加粗开关、标记显隐、上下键、撤销、增量重排。
+    /// 用离屏窗口 + 程序构造的按键事件,不点真实界面
+    @MainActor
+    static func runEditorBehaviorTests(check: (Bool, String, () -> String) -> Void) {
+        func key(_ code: UInt16, _ chars: String, flags: NSEvent.ModifierFlags = [], win: Int = 1) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: win, context: nil,
+                             characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)!
+        }
+        func esc(_ s: String) -> String { s.replacingOccurrences(of: "\n", with: "⏎") }
+        final class Box { var text = ""; var focus = false }
+
+        let suite = "shanji-editor-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let c = NoteEditorController(settings: EditorSettings(defaults: defaults))
+        let win = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 640, height: 500), styleMask: [.borderless],
+                           backing: .buffered, defer: false)
+        c.scrollView.frame = NSRect(x: 0, y: 0, width: 640, height: 500)
+        win.contentView = c.scrollView
+        win.orderBack(nil)
+        let box = Box()
+        let text = Binding<String>(get: { box.text }, set: { box.text = $0 })
+        let focus = Binding<Bool>(get: { box.focus }, set: { box.focus = $0 })
+        let tv = c.textView, lm = tv.layoutManager!, tc = tv.textContainer!, st = tv.textStorage!
+        let enter = key(36, "\r", win: win.windowNumber)
+        let down = key(125, "\u{F701}", win: win.windowNumber), up = key(126, "\u{F700}", win: win.windowNumber)
+        /// 显隐更新是延后到本轮事件之后的:等它落地
+        func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        func load(_ s: String, caret: Int? = nil) {
+            box.text = s
+            c.update(text: text, isFocused: focus, isEnabled: true, placeholder: "")
+            _ = win.makeFirstResponder(tv)
+            tv.setSelectedRange(NSRange(location: caret ?? (s as NSString).length, length: 0))
+            settle()
+            lm.ensureLayout(for: tc)
+        }
+        func isHidden(_ i: Int) -> Bool { (st.attribute(.font, at: i, effectiveRange: nil) as! NSFont).pointSize < 1 }
+        func font(_ i: Int) -> NSFont { st.attribute(.font, at: i, effectiveRange: nil) as! NSFont }
+        func caret() -> Int { tv.selectedRange().location }
+        /// 回车之后:文本等于 want,光标在末尾
+        func enterCheck(_ want: String, _ name: String) {
+            tv.keyDown(with: enter)
+            check(box.text == want && tv.selectedRange() == NSRange(location: (want as NSString).length, length: 0), name,
+                  { "「\(esc(box.text))」光标 \(caret())(期望 \(want.count))" })
+        }
+        func ns(_ s: String) -> NSString { s as NSString }
+
+        // 回车续行
+        load("- 买牛奶")
+        enterCheck("- 买牛奶\n- ", "编辑器:无序列表回车续上「- 」")
+        tv.insertText("面包", replacementRange: tv.selectedRange())
+        check(box.text == "- 买牛奶\n- 面包", "编辑器:续行后接着输入", { esc(box.text) })
+        enterCheck("- 买牛奶\n- 面包\n- ", "编辑器:再回车继续下一项")
+        enterCheck("- 买牛奶\n- 面包\n", "编辑器:空项回车收掉这一项,结束列表")
+        load("1. 第一")
+        enterCheck("1. 第一\n2. ", "编辑器:有序列表回车续「2. 」")
+        enterCheck("1. 第一\n", "编辑器:有序空项回车结束列表")
+        load("9. 第九")
+        enterCheck("9. 第九\n10. ", "编辑器:有序列表序号进位")
+        load("3) 括号序号")
+        enterCheck("3) 括号序号\n4) ", "编辑器:有序列表沿用原来的分隔符")
+        load("- [x] 已完成")
+        enterCheck("- [x] 已完成\n- [ ] ", "编辑器:清单新的一项默认未勾选")
+        load("+ 加号列表")
+        enterCheck("+ 加号列表\n+ ", "编辑器:无序列表沿用原来的符号")
+        load("  - 缩进项")
+        enterCheck("  - 缩进项\n  - ", "编辑器:嵌套列表续行保留缩进")
+        load("> 引用")
+        enterCheck("> 引用\n> ", "编辑器:引用回车续「> 」")
+        enterCheck("> 引用\n", "编辑器:空引用回车结束引用")
+        load("普通一行")
+        enterCheck("普通一行\n", "编辑器:普通段落回车就是换行")
+        load("- 买牛奶", caret: 1)
+        tv.keyDown(with: enter)
+        check(box.text == "-\n 买牛奶" && caret() == 2, "编辑器:光标在标记里不续行,原样换行", { esc(box.text) })
+        load("- 第一项第二项", caret: 5)
+        tv.keyDown(with: enter)
+        check(box.text == "- 第一项\n- 第二项" && caret() == 8, "编辑器:光标在项中间拆成两项", { esc(box.text) })
+
+        // 勾选框
+        load("- [ ] 买牛奶")
+        let box0 = c.styler.checkboxRect(forLine: 0, lm: lm)!
+        let p = tv.convert(NSPoint(x: box0.midX + tv.textContainerOrigin.x, y: box0.midY + tv.textContainerOrigin.y), to: nil)
+        let click = NSEvent.mouseEvent(with: .leftMouseDown, location: p, modifierFlags: [], timestamp: 0, windowNumber: win.windowNumber,
+                                       context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        tv.setSelectedRange(NSRange(location: 8, length: 0))
+        settle()
+        tv.mouseDown(with: click)
+        check(box.text == "- [x] 买牛奶" && caret() == 8, "编辑器:点勾选框勾上,光标不动", { esc(box.text) })
+        tv.mouseDown(with: click)
+        check(box.text == "- [ ] 买牛奶", "编辑器:再点一下取消勾选", { esc(box.text) })
+
+        // 加粗 / 斜体 / 删除线 / 行内代码
+        load("这是重点内容")
+        tv.setSelectedRange(NSRange(location: 2, length: 2))
+        settle()
+        tv.toggleEmphasis("**")
+        check(box.text == "这是**重点**内容" && tv.selectedRange() == NSRange(location: 4, length: 2), "编辑器:⌘B 选区包上 **", { esc(box.text) })
+        tv.toggleEmphasis("**")
+        check(box.text == "这是重点内容" && tv.selectedRange() == NSRange(location: 2, length: 2), "编辑器:再按 ⌘B 去掉 **", { esc(box.text) })
+        tv.toggleEmphasis("*")
+        tv.toggleEmphasis("~~")
+        tv.toggleEmphasis("`")
+        check(box.text == "这是*~~`重点`~~*内容", "编辑器:斜体/删除线/代码可以叠加", { esc(box.text) })
+        tv.setSelectedRange(NSRange(location: 0, length: 0))
+        settle()
+        tv.toggleEmphasis("**")
+        check(box.text == "****这是*~~`重点`~~*内容" && caret() == 2, "编辑器:没有选区时插入一对,光标在中间", { esc(box.text) })
+        load("**粗体**")
+        tv.setSelectedRange(NSRange(location: 0, length: 6))
+        settle()
+        tv.toggleEmphasis("**")
+        check(box.text == "粗体" && tv.selectedRange() == NSRange(location: 0, length: 2), "编辑器:选区自带标记时去掉", { esc(box.text) })
+        load("abc def")
+        tv.setSelectedRange(NSRange(location: 0, length: 3))
+        settle()
+        _ = tv.performKeyEquivalent(with: key(11, "b", flags: .command))
+        tv.setSelectedRange(NSRange(location: 8, length: 3))
+        settle()
+        _ = tv.performKeyEquivalent(with: key(34, "i", flags: .command))
+        _ = tv.performKeyEquivalent(with: key(7, "X", flags: [.command, .shift]))
+        _ = tv.performKeyEquivalent(with: key(14, "e", flags: .command))
+        check(box.text == "**abc** *~~`def`~~*", "编辑器:⌘B / ⌘I / ⇧⌘X / ⌘E 键盘事件", { esc(box.text) })
+
+        // 标记显隐
+        var doc = "- [ ] 买牛奶\n- 第二项"
+        load(doc)
+        let second = ns(doc).range(of: "- 第二项").location
+        check(isHidden(0) && isHidden(5) && !isHidden(6), "编辑器:光标不在时前缀收起,正文正常", { "" })
+        tv.setSelectedRange(NSRange(location: 2, length: 0))
+        settle()
+        check(!isHidden(0) && c.styler.lines[0].revealed, "编辑器:光标进到前缀里显示原文", { "" })
+        tv.setSelectedRange(NSRange(location: 6, length: 0))
+        settle()
+        check(isHidden(0) && isHidden(second) && !isHidden(second + 2), "编辑器:光标回到正文重新收起", { "" })
+        tv.setSelectedRange(NSRange(location: 7, length: 3))
+        settle()
+        check(isHidden(0), "编辑器:选区不碰前缀保持收起", { "" })
+        tv.setSelectedRange(NSRange(location: 1, length: 8))
+        settle()
+        check(!isHidden(0), "编辑器:选区压到前缀时显示", { "" })
+        tv.setSelectedRange(NSRange(location: second + 3, length: 0))
+        settle()
+        check(isHidden(0), "编辑器:选区离开后收起", { "" })
+        doc = "看 [苹果](https://apple.com) 尾"
+        load(doc)
+        let bracket = ns(doc).range(of: "](").location, tail = ns(doc).range(of: " 尾").location
+        check(isHidden(bracket) && isHidden(tail - 1) && !isHidden(bracket - 1) && !isHidden(tail), "编辑器:链接地址收起,链接文字正常", { "" })
+        check(c.styler.link(at: 3)?.absoluteString == "https://apple.com", "编辑器:⌘点击可取到链接地址", { "" })
+        doc = "---\n分隔线上下"
+        load(doc)
+        check(isHidden(0) && isHidden(2) && !isHidden(5), "编辑器:分隔线整行收起", { "" })
+        tv.setSelectedRange(NSRange(location: 1, length: 0))
+        settle()
+        check(!isHidden(1), "编辑器:光标进到分隔线显示原文", { "" })
+
+        // 上下键
+        doc = "a\n- [ ] 买牛奶\n- 第二项"
+        load(doc, caret: 1)
+        tv.keyDown(with: down)
+        check(caret() == ns(doc).range(of: "买牛奶").location && isHidden(2), "编辑器:从短行按↓落到正文开头,不闪出标记",
+              { "光标 \(caret())" })
+        tv.keyDown(with: up)
+        check(caret() == 1, "编辑器:再按↑回到上一行", { "光标 \(caret())" })
+        tv.keyDown(with: down)
+        tv.keyDown(with: down)
+        check(caret() == ns(doc).range(of: "第二项").location, "编辑器:连按↓↓沿着各项正文走", { "光标 \(caret())" })
+        doc = "x\n- [ ] 买牛奶\ny"
+        load(doc, caret: 2)
+        check(!isHidden(2), "编辑器:光标停在清单行首时标记显示着", { "" })
+        tv.keyDown(with: down)
+        settle()
+        check(caret() == 13 && isHidden(2), "编辑器:从清单行首按↓,下一行落点正确且原行标记重新收起",
+              { "光标 \(caret()) 隐藏=\(isHidden(2))" })
+
+        // 外部替换与撤销
+        load("第一行")
+        tv.insertText("再加一行\n", replacementRange: tv.selectedRange())
+        check(box.text == "第一行再加一行\n" && caret() == 8, "编辑器:输入后绑定拿到新文本", { esc(box.text) })
+        box.text = "换了一篇"
+        c.update(text: text, isFocused: focus, isEnabled: true, placeholder: "")
+        check(tv.string == "换了一篇" && c.styler.lines.count == 1 && caret() == 4, "编辑器:外部替换整体换掉,光标夹到范围内", { "" })
+
+        // 增量重排
+        doc = "```\ncode\n```\n之后的正文\n更多"
+        load(doc)
+        check(!isHidden(0) && !isHidden(5) && !isHidden(13), "编辑器:围栏收起,代码与正文正常", { "" })
+        let bodyFont = font(ns(doc).range(of: "之后").location)
+        check(font(5).fontName != bodyFont.fontName, "编辑器:代码块用等宽字体", { "" })
+        tv.setSelectedRange(NSRange(location: 4, length: 0))
+        settle()
+        tv.insertText("x", replacementRange: tv.selectedRange())
+        check(c.styler.lines.count == 5 && font(ns(tv.string).range(of: "之后").location) == bodyFont
+              && font(5).fontName != bodyFont.fontName, "编辑器:代码块内改动,各行样式各归各位", { "行数 \(c.styler.lines.count)" })
+        tv.insertText("\n", replacementRange: tv.selectedRange())
+        check(c.styler.lines.count == 6 && font(ns(tv.string).range(of: "之后").location) == bodyFont, "编辑器:插入换行后行表跟着变",
+              { "行数 \(c.styler.lines.count)" })
+        load("标题\n正文一\n正文二")
+        let titleFont = font(0)
+        check(titleFont.pointSize > bodyFont.pointSize && font(3) == bodyFont, "编辑器:首行是标题,其余是正文", { "" })
+        tv.setSelectedRange(NSRange(location: 0, length: 0))
+        settle()
+        tv.insertText("新\n", replacementRange: tv.selectedRange())
+        check(font(0) == titleFont && font(2) == bodyFont, "编辑器:最前面插入新行,新行成标题、老标题降级", { "" })
+        doc = "```\ncode\n```\n正文"
+        load(doc)
+        tv.setSelectedRange(NSRange(location: 10, length: 4))
+        settle()
+        tv.insertText("", replacementRange: tv.selectedRange())
+        check(c.styler.lines[1].style.kind == .code && c.styler.lines[2].style.kind == .code, "编辑器:删掉闭合围栏,后面的正文并入代码块",
+              { "\(c.styler.lines.map { $0.style.kind })" })
+        tv.undoManager?.undo()
+        check(tv.string == doc && c.styler.lines[2].style.kind == .codeFence, "编辑器:撤销后围栏回来,各行样式复原",
+              { "\(c.styler.lines.map { $0.style.kind })" })
+
+        // 中文字形:显式换成苹方后宽度正常(曾经出现过汉字被排成零宽)
+        load("周会记录 #工作\n第二行")
+        let glyph = { (i: Int) in lm.location(forGlyphAt: lm.glyphIndexForCharacter(at: i)).x }
+        check(glyph(1) - glyph(0) > 20 && font(0).fontName.contains("PingFang"), "编辑器:汉字用苹方,宽度正常", { font(0).fontName })
+        win.orderOut(nil)
     }
 
     /// WCAG 对比度(两色都按 sRGB 分量算相对亮度)

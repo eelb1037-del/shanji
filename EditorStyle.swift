@@ -27,7 +27,8 @@ struct LineStyle: Equatable {
     var hiddenMarks: [NSRange] = []     // 默认隐藏的标记;光标贴近时才显示
     var checkbox: NSRange?              // "- [ ]" 里的 "[ ]"
     var hangIndentAt: Int?              // 悬挂缩进位置(前缀结束处)
-    var prefix: String?                 // 回车续行用的原始前缀
+    var prefix: String?                 // 回车续行用的原始前缀(不含行首缩进)
+    var leading = ""                    // 行首缩进原文(空格/制表)
 
     var isList: Bool {
         switch kind {
@@ -70,8 +71,10 @@ enum MarkdownParser {
 
     private static let codeSpan = try! NSRegularExpression(pattern: #"(?<!`)`[^`\n]+`(?!`)"#)
     private static let link = try! NSRegularExpression(pattern: #"(?<!\\)\[([^\[\]\n]*)\]\(([^()\s]+)(?:[ \t]+""[^""\n]*"")?\)"#)
-    private static let bold = try! NSRegularExpression(pattern: #"(?<![*\w])(\*\*|__)(?=\S)[^\n]+?(?<=\S)\1(?![*\w])"#)
-    private static let italic = try! NSRegularExpression(pattern: #"(?<![*\w])(\*|_)(?=[^\s*_])[^\n]+?(?<=\S)\1(?![*\w])"#)
+    // 边界只排除 ASCII 字母数字:「中文**加粗**中文」是合法写法(汉字之间没有空格),
+    // 而 a*b*c、2*3*4、snake_case 这类拉丁/数字内部的星号下划线不算强调
+    private static let bold = try! NSRegularExpression(pattern: #"(?<![*A-Za-z0-9_])(\*\*|__)(?=\S)[^\n]+?(?<=\S)\1(?![*A-Za-z0-9_])"#)
+    private static let italic = try! NSRegularExpression(pattern: #"(?<![*A-Za-z0-9_])(\*|_)(?=[^\s*_])[^\n]+?(?<=\S)\1(?![*A-Za-z0-9_])"#)
     private static let strike = try! NSRegularExpression(pattern: #"(?<!~)(~~)(?=\S)[^\n]+?(?<=\S)\1(?!~)"#)
 
     private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
@@ -155,6 +158,9 @@ enum MarkdownParser {
         func abs(_ r: NSRange) -> NSRange { NSRange(location: r.location + indent, length: r.length) }
         func prefix(of m: NSTextCheckingResult) -> String { b.substring(with: m.range) }
 
+        style.leading = s.substring(to: indent)
+        // 从行首到前缀结束(含缩进)整体隐藏,由布局管理器在原位画圆点/勾选框/序号/引用竖线
+        func wholePrefix(_ m: NSTextCheckingResult) -> NSRange { NSRange(location: 0, length: indent + m.range.length) }
         if rule.firstMatch(in: body, range: full) != nil {
             style.kind = .rule
             style.hiddenMarks = [style.range]
@@ -164,23 +170,26 @@ enum MarkdownParser {
         } else if let m = checklist.firstMatch(in: body, range: full) {
             let c = b.character(at: m.range(at: 1).location)
             style.kind = .checklist(checked: c == 120 || c == 88)   // x / X
-            style.hiddenMarks = [abs(m.range)]
+            style.hiddenMarks = [wholePrefix(m)]
             style.checkbox = abs(NSRange(location: m.range(at: 1).location - 1, length: 3))
-            style.hangIndentAt = NSMaxRange(abs(m.range))
+            style.hangIndentAt = NSMaxRange(wholePrefix(m))
             style.prefix = prefix(of: m)
         } else if let m = bullet.firstMatch(in: body, range: full) {
             style.kind = .bullet
-            style.hiddenMarks = [abs(m.range)]
-            style.hangIndentAt = NSMaxRange(abs(m.range))
+            style.hiddenMarks = [wholePrefix(m)]
+            style.hangIndentAt = NSMaxRange(wholePrefix(m))
             style.prefix = prefix(of: m)
         } else if let m = numbered.firstMatch(in: body, range: full) {
             style.kind = .numbered(Int(b.substring(with: m.range(at: 1))) ?? 0)
-            style.hangIndentAt = NSMaxRange(abs(m.range))
+            style.hiddenMarks = [wholePrefix(m)]
+            style.hangIndentAt = NSMaxRange(wholePrefix(m))
             style.prefix = prefix(of: m)
         } else if let m = quote.firstMatch(in: body, range: full) {
-            style.kind = isTitle ? .title : .quote
-            style.dimMarks = [abs(NSRange(location: m.range.location, length: 1))]
-            style.hangIndentAt = NSMaxRange(abs(m.range))
+            // 引用不升格成标题:和列表一样保留自己的结构
+            style.kind = .quote
+            style.hiddenMarks = [wholePrefix(m)]
+            style.hangIndentAt = NSMaxRange(wholePrefix(m))
+            style.prefix = prefix(of: m)
         } else {
             style.kind = isTitle ? .title : .plain
         }
@@ -300,6 +309,9 @@ struct EditorTheme: Identifiable {
     /// 弱化的标记(井号、星号)
     var dim: NSColor { named("dim", \.secondary, alpha: 0.55) }
     var selection: NSColor { named("selection", \.accent, alpha: 0.28) }
+    var selectionInactive: NSColor { named("selectionInactive", \.accent, alpha: 0.14) }
+    var linkUnderline: NSColor { named("linkUnderline", \.link, alpha: 0.35) }
+    var quoteBar: NSColor { named("quoteBar", \.accent, alpha: 0.5) }
 }
 
 extension EditorTheme {
@@ -402,8 +414,10 @@ final class EditorSettings: ObservableObject {
         case .rounded:
             return base.fontDescriptor.withDesign(.rounded).map { NSFont(descriptor: $0, size: size) ?? base } ?? base
         case .serif:
-            // 中文衬线用宋体;系统没有(或要粗体)时退回系统的衬线设计体
-            if weight == .regular, let songti = NSFont(name: "Songti SC", size: size) { return songti }
+            // 中文衬线用宋体(有独立粗体);系统没有时退回系统的衬线设计体
+            let heavy = weight.rawValue >= NSFont.Weight.medium.rawValue
+            if let songti = NSFontManager.shared.font(withFamily: "Songti SC", traits: heavy ? [.boldFontMask] : [],
+                                                      weight: 5, size: size) { return songti }
             return base.fontDescriptor.withDesign(.serif).map { NSFont(descriptor: $0, size: size) ?? base } ?? base
         case .mono:
             return NSFont.monospacedSystemFont(ofSize: size - 1, weight: weight)
