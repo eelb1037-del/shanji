@@ -2,6 +2,7 @@
 // 卫生:UserDefaults/废纸篓全部注入,不碰真实环境;失败累计汇报,不因单条中断
 
 import Foundation
+import AppKit
 
 @main
 struct RunTests {
@@ -302,6 +303,106 @@ struct RunTests {
         check(!store5.exportBackupSync(to: occupied) && (try? Data(contentsOf: keep)) == Data([42]),
               "无法替换备份目标时保留原目标")
 
+        // 18) 编辑器样式解析(纯逻辑;EditorStyle.swift)
+        func eq(_ a: NSRange, _ loc: Int, _ len: Int) -> Bool { a.location == loc && a.length == len }
+        let h = MarkdownParser.line("# 一级标题", isTitle: false)
+        check(h.kind == .heading(1) && h.dimMarks.count == 1 && eq(h.dimMarks[0], 0, 1), "解析:ATX 标题")
+        check(MarkdownParser.line("会议纪要 #工作", isTitle: true).kind == .title, "解析:首行为标题")
+        check(MarkdownParser.line("会议纪要", isTitle: false).kind == .plain, "解析:普通行")
+        let box = MarkdownParser.line("- [ ] 买牛奶", isTitle: false)
+        check(box.kind == .checklist(checked: false) && eq(box.hiddenMarks[0], 0, 6)
+              && eq(box.checkbox!, 2, 3) && box.hangIndentAt == 6 && box.prefix == "- [ ] ", "解析:未勾选清单")
+        check(MarkdownParser.line("- [X] 已完成", isTitle: false).kind == .checklist(checked: true), "解析:已勾选清单")
+        let bu = MarkdownParser.line("* 事项", isTitle: false)
+        check(bu.kind == .bullet && eq(bu.hiddenMarks[0], 0, 2) && bu.prefix == "* ", "解析:无序列表")
+        let nu = MarkdownParser.line("1. 第一", isTitle: false)
+        check(nu.kind == .numbered(1) && nu.hangIndentAt == 3 && nu.prefix == "1. ", "解析:有序列表")
+        let ind = MarkdownParser.line("    - 缩进项", isTitle: false)
+        check(ind.kind == .bullet && ind.hiddenMarks[0].location == 4, "解析:列表前有缩进")
+        let qt = MarkdownParser.line("> 引用", isTitle: false)
+        check(qt.kind == .quote && eq(qt.dimMarks[0], 0, 1), "解析:引用")
+        check(MarkdownParser.line("---", isTitle: false).kind == .rule
+              && MarkdownParser.line("* * *", isTitle: false).kind == .rule
+              && MarkdownParser.line("- - -", isTitle: false).kind == .rule, "解析:分隔线")
+        check(MarkdownParser.line("```swift", isTitle: false).kind == .codeFence
+              && MarkdownParser.line("~~~", isTitle: false).kind == .codeFence, "解析:代码围栏")
+        check(MarkdownParser.line("- [x] done", isTitle: true).kind == .checklist(checked: true), "解析:清单行不当标题放大")
+        check(MarkdownParser.line("a-b 不是列表", isTitle: false).kind == .plain, "解析:行中短横不是列表")
+
+        func kinds(_ s: String) -> [String] {
+            MarkdownParser.inline(s).map { c -> String in
+                switch c.kind {
+                case .code: return "code"
+                case .bold: return "bold"
+                case .italic: return "italic"
+                case .strike: return "strike"
+                case .link(let u): return "link(\(u))"
+                }
+            }
+        }
+        check(kinds("**粗** *斜* ~~删~~ `码`") == ["code", "bold", "italic", "strike"], "行内:代码优先,其后粗/斜/删")
+        let li = MarkdownParser.inline("[苹果](https://apple.com)")
+        check(li.count == 1 && li[0].kind == .link("https://apple.com") && eq(li[0].dimMarks[0], 0, 1)
+              && eq(li[0].hiddenMarks[0], 3, 20), "行内:Markdown 链接隐藏地址")
+        check(kinds("看 https://example.com/a 和 www.apple.com") == ["link(https://example.com/a)", "link(https://www.apple.com)"],
+              "行内:裸链接自动识别")
+        check(kinds("`**a**`") == ["code"], "行内:代码里的星号不当加粗")
+        check(kinds("a*b*c 2*3*4") == [], "行内:夹在文字/数字间的星号不当斜体")
+        check(kinds("普通文字,没有标记") == [] && kinds("一句带句号的话.") == [], "行内:普通文本无样式")
+
+        let doc = "\n\n  标题  \n正文\n```js\ncode\n```\n- [ ] 事项\n"
+        let ns = doc as NSString
+        let tr = require(MarkdownParser.titleRange(in: ns), "标题范围")
+        check(eq(tr, 2, 6), "标题:取首个非空行(含首尾空白)")
+        let long = String(repeating: "长", count: 61) + "\n正文"
+        check(MarkdownParser.titleRange(in: long as NSString) == nil, "标题:超长首行不放大")
+        let cb = MarkdownParser.codeBlocks(in: ns)
+        check(cb.count == 1 && ns.substring(with: cb[0]) == "code", "代码块:围栏之间的行")
+        let unclosed = "```js\ncode\n更多" as NSString
+        let cb2 = MarkdownParser.codeBlocks(in: unclosed)
+        check(cb2.count == 1 && unclosed.substring(with: cb2[0]) == "code\n更多", "代码块:未闭合围栏到文末为止")
+        check(MarkdownParser.lineRanges(in: ns).count == 8, "分行:不含换行符,数量正确")
+
+        // 19) 状态文案分类(底栏改造:正常保存不打扰,出错必须常驻)
+        check(statusTone("") == .silent && statusTone("已打开 · 20:17") == .silent, "状态:空与「已打开」不显示")
+        check(statusTone("保存中…") == .brief && statusTone("已保存 20:17") == .brief
+              && statusTone("已同步外部修改 20:17") == .brief && statusTone("草稿已另存为新笔记") == .brief
+              && statusTone("已导出 20:17") == .brief && statusTone("已备份 20:17") == .brief, "状态:正常流程短暂显示")
+        check(statusTone("保存失败：磁盘已满") == .alert && statusTone("恢复失败：无法创建快照") == .alert
+              && statusTone("已保存 20:17 · 重命名失败") == .alert
+              && statusTone("正文已移到废纸篓 · 历史快照仍保留在原目录") == .alert
+              && statusTone("无法读取此笔记，请检查文件权限或 UTF-8 编码") == .alert
+              && statusTone("备份失败") == .alert && statusTone("从没见过的新状态") == .brief
+              && statusTone("已恢复") == .brief, "状态:失败类常驻,其余短暂显示")
+
+        // 20) 外观设置:默认值、持久化、非法值回退
+        let lookSuite = "shanji-look-\(UUID().uuidString)"
+        let lookDefaults = UserDefaults(suiteName: lookSuite)!
+        defer { lookDefaults.removePersistentDomain(forName: lookSuite) }
+        let look = EditorSettings(defaults: lookDefaults)
+        check(look.themeID == "paper" && look.fontID == NoteFont.rounded.rawValue && look.fontSize == 16
+              && look.lineSpacing == 7 && EditorTheme.all.count == 4, "外观:默认暖纸/圆润/16/7")
+        look.themeID = "mono"; look.fontID = NoteFont.serif.rawValue; look.fontSize = 18; look.lineSpacing = 3
+        let look2 = EditorSettings(defaults: lookDefaults)
+        check(look2.themeID == "mono" && look2.fontID == NoteFont.serif.rawValue && look2.fontSize == 18
+              && look2.lineSpacing == 3 && look2.theme.name == "黑白", "外观:重启后保留")
+        lookDefaults.set("no-such-theme", forKey: EditorSettings.themeKey)
+        lookDefaults.set("no-such-font", forKey: EditorSettings.fontKey)
+        lookDefaults.set(99.0, forKey: EditorSettings.sizeKey)
+        lookDefaults.set(-5.0, forKey: EditorSettings.spacingKey)
+        let look3 = EditorSettings(defaults: lookDefaults)
+        check(look3.themeID == "paper" && look3.fontID == NoteFont.rounded.rawValue && look3.fontSize == 16
+              && look3.lineSpacing == 7, "外观:非法值回退到默认")
+        var contrastOK = true
+        for t in EditorTheme.all {
+            for p in [t.light, t.dark] {
+                contrastOK = contrastOK && Self.contrastRatio(p.background, p.text) >= 7
+                    && Self.contrastRatio(p.background, p.accent) >= 3
+                    && Self.contrastRatio(p.background, p.secondary) >= 3
+            }
+        }
+        check(contrastOK, "外观:四套主题文字与背景对比度达标")
+
         if failures.isEmpty {
             print("✅ 全部 \(passed) 项测试通过")
         } else {
@@ -309,5 +410,19 @@ struct RunTests {
             for f in failures { print("   - \(f)") }
             exit(1)
         }
+    }
+
+    /// WCAG 对比度(两色都按 sRGB 分量算相对亮度)
+    static func contrastRatio(_ a: NSColor, _ b: NSColor) -> Double {
+        func luminance(_ c: NSColor) -> Double {
+            guard let c = c.usingColorSpace(.sRGB) else { return 1 }
+            func linear(_ v: CGFloat) -> Double {
+                let v = Double(v)
+                return v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(c.redComponent) + 0.7152 * linear(c.greenComponent) + 0.0722 * linear(c.blueComponent)
+        }
+        let la = luminance(a), lb = luminance(b)
+        return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
     }
 }

@@ -4,5 +4,5 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 mkdir -p build-test
-swiftc -swift-version 5 NoteStore.swift test.swift -o build-test/run-tests
+swiftc -swift-version 5 NoteStore.swift EditorStyle.swift test.swift -o build-test/run-tests
 ./build-test/run-tests
