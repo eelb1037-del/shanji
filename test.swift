@@ -200,6 +200,21 @@ struct RunTests {
         try? "未选中笔记的新内容".write(to: extURL, atomically: true, encoding: .utf8)
         store4.select(extId)
         check(store4.draft == "未选中笔记的新内容", "选中笔记时重新读盘")
+        // 目录级外部同步：新增、修改、删除
+        let extAddedURL = dir.appendingPathComponent("外部新建.md")
+        try? "外部新建标题\n同步正文".write(to: extAddedURL, atomically: true, encoding: .utf8)
+        store4.syncExternalEdits()
+        check(store4.notes.contains { $0.id == "外部新建" && $0.title == "外部新建标题" },
+              "目录同步:外部新增 .md 被自动发现")
+        try? "外部改过的新标题\n同步正文".write(to: extAddedURL, atomically: true, encoding: .utf8)
+        try? fm.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: extAddedURL.path)
+        store4.syncExternalEdits()
+        check(store4.notes.contains { $0.id == "外部新建" && $0.title == "外部改过的新标题" },
+              "目录同步:非当前笔记外部修改被刷新")
+        try? fm.removeItem(at: extAddedURL)
+        store4.syncExternalEdits()
+        check(!store4.notes.contains { $0.id == "外部新建" },
+              "目录同步:外部删除 .md 从列表移除")
 
         // 15) 回归:写盘失败明示 + 恢复可写后重试成功(#1)
         let rwId = store4.selectedId!
@@ -658,6 +673,47 @@ struct RunTests {
         load("周会记录 #工作\n第二行")
         let glyph = { (i: Int) in lm.location(forGlyphAt: lm.glyphIndexForCharacter(at: i)).x }
         check(glyph(1) - glyph(0) > 20 && font(0).fontName.contains("PingFang"), "编辑器:汉字用苹方,宽度正常", { font(0).fontName })
+
+        // 大写 [X] 勾选框点击一次即取消勾选
+        load("- [X] 大写勾选", caret: 8)
+        if let rect = c.styler.checkboxRect(forLine: 0, lm: lm) {
+            let p = tv.convert(NSPoint(x: rect.midX + tv.textContainerOrigin.x, y: rect.midY + tv.textContainerOrigin.y), to: nil)
+            tv.mouseDown(with: NSEvent.mouseEvent(with: .leftMouseDown, location: p, modifierFlags: [], timestamp: 0,
+                                                  windowNumber: win.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+            check(tv.string == "- [ ] 大写勾选", "编辑器:大写 [X] 勾选框点一下取消勾选", { esc(tv.string) })
+        }
+
+        // 外观/主题切换同步刷新光标色与选区色
+        c.settings.themeID = "clean"
+        win.appearance = NSAppearance(named: .aqua)
+        c.update(text: text, isFocused: focus, isEnabled: true, placeholder: "")
+        let lightCaret = tv.insertionPointColor
+        win.appearance = NSAppearance(named: .darkAqua)
+        c.update(text: text, isFocused: focus, isEnabled: true, placeholder: "")
+        let darkCaret = tv.insertionPointColor
+        check(lightCaret != darkCaret && darkCaret == c.styler.colors.accent,
+              "编辑器:深浅色切换同步刷新光标强调色", { "\(String(describing: lightCaret)) vs \(String(describing: darkCaret))" })
+        win.appearance = nil
+
+        // 光标落入隐藏标记时 typingAttributes 不继承 0.1pt 透明字体
+        load("- [ ] 清单正文", caret: 8)
+        tv.setSelectedRange(NSRange(location: 1, length: 0))
+        let typingFont = tv.typingAttributes[.font] as? NSFont
+        let typingColor = tv.typingAttributes[.foregroundColor] as? NSColor
+        check((typingFont?.pointSize ?? 0) > 5 && typingColor != .clear,
+              "编辑器:光标落入隐藏标记时 typingAttributes 不变透明极小字",
+              { "font=\(String(describing: typingFont?.pointSize)) color=\(String(describing: typingColor))" })
+
+        // 编辑器内查找与循环跳转
+        load("苹果 香蕉 苹果", caret: 0)
+        let hit1 = c.findNext("苹果", fromStart: true)
+        let r1 = tv.selectedRange()
+        let hit2 = c.findNext("苹果")
+        let r2 = tv.selectedRange()
+        let hit3 = c.findNext("苹果")
+        let r3 = tv.selectedRange()
+        check(hit1 && hit2 && hit3 && r1.location == 0 && r2.location == 6 && r3.location == 0,
+              "编辑器:页内查找定位与循环跳转", { "r1=\(r1) r2=\(r2) r3=\(r3)" })
         win.orderOut(nil)
     }
 

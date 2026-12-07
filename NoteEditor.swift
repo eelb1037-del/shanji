@@ -103,6 +103,8 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
     var onTextChange: ((String) -> Void)?
     /// 当前的光标/选区(重排时用它判断标记显隐)
     var currentSelection: (() -> NSRange)?
+    /// 外观或主题色板变化后回调(用于刷新光标色、选区色、默认输入色)
+    var onPaletteChange: (() -> Void)?
 
     private(set) var lines: [Line] = []
     private var restyling = false
@@ -175,6 +177,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         paletteKey = key
         colors = ResolvedColors(dark ? settings.theme.dark : settings.theme.light)
         restyleAll()
+        onPaletteChange?()
     }
 
     /// 只重排改动涉及的行。行与行之间只有两种依赖:首个非空行是标题、围栏之后的行算代码。
@@ -777,10 +780,11 @@ final class NoteTextView: NSTextView {
            let box = checkboxHit(event, styler: styler, lm: lm, container: container) {
             let selection = selectedRange()
             let line = styler.lines[box.0]
-            // 勾选状态就是「[ ]」中间那个字符;x ↔ 空格
+            // 勾选状态就是「[ ]」中间那个字符;x/X ↔ 空格
             if let checkbox = line.style.checkbox {
                 let mark = NSRange(location: line.range.location + checkbox.location + 1, length: 1)
-                let checked = (string as NSString).character(at: mark.location) == 120
+                let c = (string as NSString).character(at: mark.location)
+                let checked = c == 120 || c == 88
                 insertText(checked ? " " : "x", replacementRange: mark)
                 setSelectedRange(selection)
             }
@@ -953,6 +957,8 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
         tv.importsGraphics = false
         tv.usesFontPanel = false
         tv.allowsUndo = true
+        tv.usesFindBar = true
+        tv.isIncrementalSearchingEnabled = true
         tv.drawsBackground = false            // 露出 SwiftUI 的主题底色
         tv.focusRingType = .none
         // 自动替换会把直引号变弯引号、把 -- 变破折号,毁掉 Markdown 和代码
@@ -984,10 +990,14 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
             // 外部整体替换文本时也会走到这里,不回写
             if self?.replacingText == false { self?.textBinding.wrappedValue = text }
         }
+        styler.onPaletteChange = { [weak self] in
+            self?.applyThemeColors()
+        }
         storage.delegate = styler
         lm.styler = styler
         tv.styler = styler
         tv.delegate = self
+        styler.updateAppearance(tv.effectiveAppearance)
         applyThemeColors()
     }
 
@@ -1014,14 +1024,56 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
         }
         let focused = textView.window?.firstResponder === textView
         if isFocused.wrappedValue != focused, let window = textView.window {
-            if isFocused.wrappedValue { window.makeFirstResponder(textView) } else { window.makeFirstResponder(nil) }
+            if isFocused.wrappedValue {
+                NoteEditorController.current = self
+                window.makeFirstResponder(textView)
+            } else {
+                window.makeFirstResponder(nil)
+            }
         }
     }
 
     private func applyThemeColors() {
         textView.insertionPointColor = styler.colors.accent
         textView.selectedTextAttributes = [.backgroundColor: styler.colors.selection]
-        textView.typingAttributes = [.font: styler.bodyFont, .foregroundColor: styler.colors.text]
+        syncTypingAttributes(for: textView.selectedRange())
+    }
+
+    /// 组词(输入法)期间的字样跟随光标处;若落点仍在未展开的隐藏标记里,退回正文样式避免变成 0.1pt 透明字
+    private func syncTypingAttributes(for sel: NSRange) {
+        guard sel.length == 0, let storage = textView.textStorage, storage.length > 0 else {
+            textView.typingAttributes = [.font: styler.bodyFont, .foregroundColor: styler.colors.text]
+            return
+        }
+        let attrs = storage.attributes(at: min(sel.location, storage.length - 1), effectiveRange: nil)
+        let font = (attrs[.font] as? NSFont).flatMap { $0.pointSize > 5 ? $0 : nil } ?? styler.bodyFont
+        let color = (attrs[.foregroundColor] as? NSColor).flatMap { $0 == .clear ? nil : $0 } ?? styler.colors.text
+        textView.typingAttributes = [.font: font, .foregroundColor: color]
+    }
+
+    /// 在当前笔记里查找并跳到匹配项(支持循环查找与系统高亮闪烁)
+    @discardableResult
+    func findNext(_ query: String, fromStart: Bool = false) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return false }
+        let ns = textView.string as NSString
+        guard ns.length > 0 else { return false }
+        let start = fromStart ? 0 : min(NSMaxRange(textView.selectedRange()), ns.length)
+        var hit = ns.range(of: q, options: .caseInsensitive, range: NSRange(location: start, length: ns.length - start))
+        if hit.location == NSNotFound && start > 0 {
+            hit = ns.range(of: q, options: .caseInsensitive, range: NSRange(location: 0, length: start))
+        }
+        guard hit.location != NSNotFound else { return false }
+        textView.setSelectedRange(hit)
+        textView.scrollRangeToVisible(hit)
+        textView.showFindIndicator(for: hit)
+        return true
+    }
+
+    @discardableResult
+    static func findNext(_ query: String, fromStart: Bool = false) -> Bool {
+        guard let current else { return false }
+        return current.findNext(query, fromStart: fromStart)
     }
 
     /// 「加粗/斜体/删除线/行内代码」菜单命令:只在编辑器正被编辑时生效
@@ -1050,16 +1102,10 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
                 guard let self else { return }
                 self.revealScheduled = false
                 self.styler.selectionChanged(self.pendingSelection)
+                self.syncTypingAttributes(for: self.pendingSelection)
             }
         }
-        // 组词(输入法)期间的字样跟随光标处:纯文本视图默认只用一种字体
-        if sel.length == 0, textView.textStorage!.length > 0 {
-            let attrs = textView.textStorage!.attributes(at: min(sel.location, textView.textStorage!.length - 1), effectiveRange: nil)
-            var typing: [NSAttributedString.Key: Any] = [:]
-            if let font = attrs[.font] { typing[.font] = font }
-            if let color = attrs[.foregroundColor] { typing[.foregroundColor] = color }
-            textView.typingAttributes = typing
-        }
+        syncTypingAttributes(for: sel)
     }
 }
 

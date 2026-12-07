@@ -365,15 +365,68 @@ final class NoteStore: ObservableObject {
         }
     }
 
-    /// 仅编辑器没有未保存内容时，同步外部修改
+    /// 同步外部修改：更新当前笔记(仅当本地无未保存草稿)，并感知目录内外部新增/删除/修改的 .md 文件
     func syncExternalEdits() {
-        guard let note = currentNote else { return }
-        let cached = contentCache[note.id]
-        guard cached == nil || draft == cached else { return }
-        if let disk = try? readNoteFile(note.url), disk != cached {
-            draft = disk
-            updateNote(id: note.id, url: note.url, content: disk)
-            saveStatus = "已同步外部修改 \(clockString(Date()))"
+        let fm = FileManager.default
+        let currentId = selectedId
+        let currentCached = currentId.flatMap { contentCache[$0] }
+        let hasUnsavedDraft = currentId != nil && currentCached != nil && draft != currentCached
+
+        let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        var diskURLs: [String: URL] = [:]
+        for url in files where url.pathExtension == "md" {
+            diskURLs[url.deletingPathExtension().lastPathComponent] = url
+        }
+
+        var listChanged = false
+        var currentDeletedExternally = false
+
+        // 1) 移除外部已删除的笔记(当前有未保存草稿的笔记保留，交给冲突保护)
+        notes.removeAll { note in
+            guard diskURLs[note.id] == nil else { return false }
+            if note.id == currentId {
+                if hasUnsavedDraft { return false }
+                currentDeletedExternally = true
+            }
+            contentCache.removeValue(forKey: note.id)
+            listChanged = true
+            return true
+        }
+
+        // 2) 吸收外部新增与非当前笔记的修改
+        for (id, url) in diskURLs where id != currentId {
+            let diskMtime = (try? fm.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)
+            if let idx = notes.firstIndex(where: { $0.id == id }) {
+                if let diskMtime, diskMtime != notes[idx].updatedAt {
+                    let content = try? readNoteFile(url)
+                    contentCache[id] = content
+                    notes[idx] = makeNote(id: id, url: url, content: content)
+                    listChanged = true
+                }
+            } else {
+                let content = try? readNoteFile(url)
+                contentCache[id] = content
+                notes.append(makeNote(id: id, url: url, content: content))
+                listChanged = true
+            }
+        }
+
+        // 3) 同步当前笔记的外部修改(本地无未保存草稿时)
+        if let id = currentId, let url = diskURLs[id], !hasUnsavedDraft {
+            if let disk = try? readNoteFile(url), disk != currentCached {
+                draft = disk
+                updateNote(id: id, url: url, content: disk)
+                saveStatus = "已同步外部修改 \(clockString(Date()))"
+                listChanged = false // updateNote 已排序并校验标签
+            }
+        }
+
+        if listChanged {
+            sortNotes()
+            validateTagFilter()
+        }
+        if currentDeletedExternally {
+            openNote(notes.first?.id)
         }
     }
 

@@ -11,6 +11,7 @@ extension Notification.Name {
     static let shanjiToggleWindow = Notification.Name("shanji.toggleWindow")
     static let shanjiFocusEditor = Notification.Name("shanji.focusEditor")
     static let shanjiOpenAppearance = Notification.Name("shanji.openAppearance")
+    static let shanjiFindInEditor = Notification.Name("shanji.findInEditor")
 }
 
 @main
@@ -388,6 +389,17 @@ struct SidebarView: View {
                     .font(.system(size: 13))
                     .focused($searchFocused)
                     .onExitCommand { store.query = "" }
+                    .onSubmit {
+                        guard !visible.isEmpty else { return }
+                        if store.selectedId == nil || !visible.contains(where: { $0.id == store.selectedId }) {
+                            _ = store.select(visible[0].id)
+                        }
+                        let q = store.query.trimmingCharacters(in: .whitespacesAndNewlines)
+                        NotificationCenter.default.post(name: .shanjiFocusEditor, object: nil)
+                        if !q.isEmpty {
+                            NotificationCenter.default.post(name: .shanjiFindInEditor, object: q)
+                        }
+                    }
                 if !store.query.isEmpty {
                     Button {
                         store.query = ""
@@ -562,7 +574,7 @@ func relativeDate(_ date: Date) -> String {
     if cal.isDateInToday(date) { return timeFormatter.string(from: date) }
     if cal.isDateInYesterday(date) { return "昨天" }
     let days = (cal.dateComponents([.day], from: cal.startOfDay(for: date), to: cal.startOfDay(for: Date())).day ?? 0)
-    if days < 7 { return "\(days)天前" }
+    if days > 0 && days < 7 { return "\(days)天前" }
     if cal.component(.year, from: date) == cal.component(.year, from: Date()) {
         return shortDateFormatter.string(from: date)
     }
@@ -657,11 +669,23 @@ struct EditorView: View {
         HStack(spacing: 8) {
             if let tags = store.currentNote?.tags, !tags.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         ForEach(tags, id: \.self) { t in
+                            let active = store.tagFilter == t
                             Text("#\(t)")
-                                .font(.system(size: 11))
-                                .foregroundStyle(secondaryColor)
+                                .font(.system(size: 11, weight: active ? .semibold : .regular))
+                                .foregroundStyle(active ? Color(nsColor: theme.accent) : secondaryColor)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .fill(Color(nsColor: theme.accent).opacity(active ? 0.14 : 0))
+                                )
+                                .overlay(
+                                    TopBandClickCatcher(toolTip: active ? "取消 #\(t) 筛选" : "按 #\(t) 筛选") {
+                                        store.tagFilter = active ? nil : t
+                                    }
+                                )
                         }
                     }
                 }
@@ -789,12 +813,23 @@ struct EditorView: View {
             // ⌥Space / 菜单栏呼出后,光标直接落到编辑区(速记零阻力)
             DispatchQueue.main.async { editorFocused = true }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .shanjiFindInEditor)) { note in
+            guard let q = note.object as? String else { return }
+            // 等切换笔记后的编辑器重建完成再定位匹配项
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                editorFocused = true
+                _ = NoteEditorController.findNext(q, fromStart: true)
+            }
+        }
         .background {
             // 快捷键入口:顶栏按钮在系统热区里收不到 SwiftUI 的按键等价,这里统一挂
             Group {
                 Button("保存") { store.flushPendingSave() }.keyboardShortcut("s", modifiers: .command)
                 Button("新建") { createNote() }.keyboardShortcut("n", modifiers: .command)
                 Button("随机回顾") { store.reviewRandom() }.keyboardShortcut("r", modifiers: [.command, .option])
+                Button("查找下一个") {
+                    _ = NoteEditorController.findNext(store.query)
+                }.keyboardShortcut("g", modifiers: .command)
             }
             .opacity(0)
             .frame(width: 0, height: 0)
