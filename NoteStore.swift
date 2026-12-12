@@ -61,6 +61,8 @@ func stripMarkdownForPreview(_ line: String) -> String {
     } else if let r = s.range(of: #"^(?:#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+)"#, options: .regularExpression) {
         s.removeSubrange(r)
     }
+    // ![说明](路径) → [图片]
+    s = s.replacingOccurrences(of: #"!\[([^\[\]]*)\]\([^()\s]+(?:\s+"[^"]*")?\)"#, with: "[图片]", options: .regularExpression)
     // [文字](链接) → 文字
     s = s.replacingOccurrences(of: #"\[([^\[\]]+)\]\([^()\s]+(?:\s+"[^"]*")?\)"#, with: "$1", options: .regularExpression)
     // 行内代码 / 加粗 / 斜体 / 删除线标记
@@ -179,13 +181,13 @@ final class NoteStore: ObservableObject {
         set { draftState.text = newValue }
     }
 
-    let folder: URL
+    @Published private(set) var folder: URL
     let defaults: UserDefaults
     /// 废纸篓可注入(测试避免动真实废纸篓);nil = 系统废纸篓
     var trashHandler: ((URL) throws -> Void)?
     /// 保存失败弹窗开关(测试环境关掉,避免模态框卡住无头进程)
     var showsSaveFailureAlert = true
-    private let historyFolder: URL
+    private var historyFolder: URL { folder.appendingPathComponent(".history", isDirectory: true) }
     private var contentCache: [String: String] = [:]
     private var fileMetaCache: [String: (Date, UInt64)] = [:]
     private var saveTask: Task<Void, Never>?
@@ -194,10 +196,16 @@ final class NoteStore: ObservableObject {
     private var pinnedIds: Set<String> = []
     private var didAlertSaveFailure = false
 
+    static let customFolderKey = "shanji.customFolder"
     static let maxVersions = 20
     private static let snapshotInterval: TimeInterval = 300   // 小改动 5 分钟一份
     private static let snapshotBigChange = 300                // 大改动(字符差)实时一份
     private static let autosaveDelay: UInt64 = 350_000_000    // 350ms 防抖
+
+    static var defaultFolder: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("闪记", isDirectory: true)
+    }
 
     init(directory: URL? = nil, defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -206,11 +214,11 @@ final class NoteStore: ObservableObject {
             folder = d
         } else if let env = ProcessInfo.processInfo.environment["SHANJI_DIR"], !env.isEmpty {
             folder = URL(fileURLWithPath: env, isDirectory: true)
+        } else if let savedPath = defaults.string(forKey: Self.customFolderKey), !savedPath.isEmpty {
+            folder = URL(fileURLWithPath: savedPath, isDirectory: true)
         } else {
-            let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            folder = docs.appendingPathComponent("闪记", isDirectory: true)
+            folder = Self.defaultFolder
         }
-        historyFolder = folder.appendingPathComponent(".history", isDirectory: true)
         try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
         try? fm.createDirectory(at: historyFolder, withIntermediateDirectories: true)
         loadPins()
@@ -227,6 +235,68 @@ final class NoteStore: ObservableObject {
 
     deinit {
         folderWatcher?.cancel()
+    }
+
+    /// 切换笔记目录(支持选到 iCloud Drive 目录实现零配置多机同步)
+    @discardableResult
+    func switchFolder(to newFolder: URL) -> Bool {
+        let target = newFolder.standardizedFileURL
+        guard target != folder.standardizedFileURL else { return true }
+        guard flushPendingSave() else { return false }
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: target, withIntermediateDirectories: true)
+            try fm.createDirectory(at: target.appendingPathComponent(".history", isDirectory: true), withIntermediateDirectories: true)
+        } catch {
+            saveStatus = "切换目录失败：\(error.localizedDescription)"
+            return false
+        }
+        folderWatcher?.cancel()
+        folderWatcher = nil
+        syncDebounceTask?.cancel()
+        folder = target
+        defaults.set(target.path, forKey: Self.customFolderKey)
+        pinnedIds = []
+        query = ""
+        tagFilter = nil
+        loadPins()
+        loadAll()
+        openNote(notes.first?.id)
+        startFolderWatcher()
+        saveStatus = "已切换笔记目录"
+        return true
+    }
+
+    /// 保存粘贴的图片到笔记目录的 .assets/ 下,返回纯 Markdown 相对路径
+    func saveImageAsset(_ pngData: Data) -> String? {
+        let fm = FileManager.default
+        let assetsDir = folder.appendingPathComponent(".assets", isDirectory: true)
+        do {
+            try fm.createDirectory(at: assetsDir, withIntermediateDirectories: true)
+            var stamp = Date()
+            var name = "img-\(Self.filenameStamp(stamp)).png"
+            var url = assetsDir.appendingPathComponent(name)
+            while fm.fileExists(atPath: url.path) {
+                stamp = stamp.addingTimeInterval(0.001)
+                name = "img-\(Self.filenameStamp(stamp)).png"
+                url = assetsDir.appendingPathComponent(name)
+            }
+            try pngData.write(to: url, options: .withoutOverwriting)
+            return ".assets/\(name)"
+        } catch {
+            saveStatus = "保存图片失败：\(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    /// 解析笔记内的相对附件路径(严格限制在当前笔记目录内,防止路径穿越)
+    func resolveAssetURL(_ relativePath: String) -> URL? {
+        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("://"), !trimmed.hasPrefix("/") else { return nil }
+        let base = folder.resolvingSymlinksInPath().standardizedFileURL
+        let candidate = base.appendingPathComponent(trimmed).resolvingSymlinksInPath().standardizedFileURL
+        guard candidate.path.hasPrefix(base.path + "/") else { return nil }
+        return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
     }
 
     /// 监听笔记目录文件系统变动(iCloud / Syncthing / 外部编辑器增删改实时生效)
@@ -288,13 +358,18 @@ final class NoteStore: ObservableObject {
 
     /// 后台备份笔记目录。先在目标卷生成 ZIP，再原子替换旧备份。
     func exportBackup(to destination: URL, completion: @escaping (Bool) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let ok = self?.exportBackupSync(to: destination) ?? false
+        let source = folder
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ok = Self.exportBackupSync(from: source, to: destination)
             DispatchQueue.main.async { completion(ok) }
         }
     }
 
-    nonisolated func exportBackupSync(to destination: URL) -> Bool {
+    func exportBackupSync(to destination: URL) -> Bool {
+        Self.exportBackupSync(from: folder, to: destination)
+    }
+
+    nonisolated static func exportBackupSync(from sourceFolder: URL, to destination: URL) -> Bool {
         let fm = FileManager.default
         let staging = fm.temporaryDirectory.appendingPathComponent("shanji-backup-\(UUID())", isDirectory: true)
         let parent = destination.deletingLastPathComponent().resolvingSymlinksInPath()
@@ -307,7 +382,7 @@ final class NoteStore: ObservableObject {
         do {
             try fm.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             let excluded = Set([staging, finalURL].map { $0.resolvingSymlinksInPath().standardizedFileURL.path })
-            try stageBackup(from: folder.resolvingSymlinksInPath(), to: staging, excluding: excluded)
+            try stageBackup(from: sourceFolder.resolvingSymlinksInPath(), to: staging, excluding: excluded)
             try fm.createDirectory(at: parent, withIntermediateDirectories: true)
             let zip = Process()
             zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
@@ -321,7 +396,7 @@ final class NoteStore: ObservableObject {
         }
     }
 
-    nonisolated private func stageBackup(from source: URL, to target: URL, excluding paths: Set<String>) throws {
+    nonisolated private static func stageBackup(from source: URL, to target: URL, excluding paths: Set<String>) throws {
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey]
         for url in try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: Array(keys)) {
@@ -371,11 +446,35 @@ final class NoteStore: ObservableObject {
     }
 
     private func readNoteFile(_ url: URL) throws -> String {
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        guard attributes[.type] as? FileAttributeType == .typeRegular else {
-            throw CocoaError(.fileReadUnsupportedScheme)
+        var coordError: NSError?
+        var readResult: Result<String, Error>?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &coordError) { coordURL in
+            readResult = Result {
+                let attributes = try FileManager.default.attributesOfItem(atPath: coordURL.path)
+                guard attributes[.type] as? FileAttributeType == .typeRegular else {
+                    throw CocoaError(.fileReadUnsupportedScheme)
+                }
+                return normalizeLineEndings(try String(contentsOf: coordURL, encoding: .utf8))
+            }
         }
-        return normalizeLineEndings(try String(contentsOf: url, encoding: .utf8))
+        if let readResult { return try readResult.get() }
+        throw coordError ?? CocoaError(.fileReadUnknown)
+    }
+
+    private func writeNoteFile(_ content: String, to url: URL) throws {
+        var coordError: NSError?
+        var writeError: Error?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: url, options: .forReplacing, error: &coordError) { coordURL in
+            do {
+                try content.write(to: coordURL, atomically: true, encoding: .utf8)
+            } catch {
+                writeError = error
+            }
+        }
+        if let writeError { throw writeError }
+        if let coordError { throw coordError }
     }
 
     private func makeNote(id: String, url: URL, content: String?) -> Note {
@@ -554,6 +653,21 @@ final class NoteStore: ObservableObject {
         }
     }
 
+    /// 带初始标题新建(供 ⌘K 快速跳转直接新建)
+    @discardableResult
+    func createNote(titled title: String) -> Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return createNote() }
+        guard flushPendingSave() else { return false }
+        do {
+            try createFile(content: trimmed + "\n\n", base: slug(trimmed))
+            return true
+        } catch {
+            saveStatus = "新建失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
     private func unusedId(basedOn base: String) -> String {
         let fm = FileManager.default
         var id = base
@@ -649,7 +763,7 @@ final class NoteStore: ObservableObject {
             if try readNoteFile(note.url) != old {
                 return reportSaveFailure("磁盘上的笔记已被外部修改", restoring: restoring)
             }
-            try content.write(to: note.url, atomically: true, encoding: .utf8)
+            try writeNoteFile(content, to: note.url)
         } catch {
             return reportSaveFailure(error.localizedDescription, restoring: restoring)
         }

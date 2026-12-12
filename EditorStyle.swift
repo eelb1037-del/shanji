@@ -18,6 +18,7 @@ struct LineStyle: Equatable {
         case rule                        // --- *** ___
         case codeFence                   // ``` ~~~
         case code                        // 围栏之间的行
+        case image(alt: String, path: String) // 独立图片行 ![alt](path)
         case plain
     }
 
@@ -70,6 +71,7 @@ enum MarkdownParser {
     private static let bullet = try! NSRegularExpression(pattern: #"^[-*+][ \t]+"#)
     private static let numbered = try! NSRegularExpression(pattern: #"^(\d{1,3})([.)])[ \t]+"#)
     private static let quote = try! NSRegularExpression(pattern: #"^>[ \t]?"#)
+    private static let imageLine = try! NSRegularExpression(pattern: #"^!\[([^\[\]\n]*)\]\(([^()\s]+)(?:[ \t]+"[^"\n]*")?\)[ \t]*$"#)
 
     private static let codeSpan = try! NSRegularExpression(pattern: #"(?<!`)`[^`\n]+`(?!`)"#)
     private static let link = try! NSRegularExpression(pattern: #"(?<!\\)\[([^\[\]\n]*)\]\(([^()\s]+)(?:[ \t]+""[^""\n]*"")?\)"#)
@@ -198,6 +200,11 @@ enum MarkdownParser {
             style.hiddenMarks = [wholePrefix(m)]
             style.hangIndentAt = NSMaxRange(wholePrefix(m))
             style.prefix = prefix(of: m)
+        } else if let m = imageLine.firstMatch(in: body, range: full) {
+            let alt = b.substring(with: m.range(at: 1))
+            let path = b.substring(with: m.range(at: 2))
+            style.kind = .image(alt: alt, path: path)
+            style.hiddenMarks = [style.range]
         } else {
             style.kind = isTitle ? .title : .plain
         }

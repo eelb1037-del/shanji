@@ -5,6 +5,7 @@ import SwiftUI
 import AppKit
 import Carbon.HIToolbox
 import Combine
+import ServiceManagement
 import UniformTypeIdentifiers
 
 extension Notification.Name {
@@ -13,6 +14,7 @@ extension Notification.Name {
     static let shanjiOpenAppearance = Notification.Name("shanji.openAppearance")
     static let shanjiFindInEditor = Notification.Name("shanji.findInEditor")
     static let shanjiToggleSidebar = Notification.Name("shanji.toggleSidebar")
+    static let shanjiQuickSwitch = Notification.Name("shanji.quickSwitch")
 }
 
 @main
@@ -46,6 +48,9 @@ struct ShanjiApp: App {
                 Button("专注模式（切换侧栏）") {
                     NotificationCenter.default.post(name: .shanjiToggleSidebar, object: nil)
                 }.keyboardShortcut("\\", modifiers: .command)
+                Button("快速跳转…") {
+                    NotificationCenter.default.post(name: .shanjiQuickSwitch, object: nil)
+                }.keyboardShortcut("k", modifiers: .command)
             }
             CommandGroup(replacing: .appSettings) {
                 Button("外观与字体…") { NotificationCenter.default.post(name: .shanjiOpenAppearance, object: nil) }
@@ -334,6 +339,7 @@ struct ContentView: View {
     @EnvironmentObject private var settings: EditorSettings
     @Environment(\.scenePhase) private var scenePhase
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var showQuickSwitcher = false
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -353,12 +359,23 @@ struct ContentView: View {
         .frame(minWidth: 880, minHeight: 580)
         .tint(Color(nsColor: settings.theme.accent))
         .background(WindowChrome(store: store))
+        .overlay {
+            if showQuickSwitcher {
+                QuickSwitcherOverlay(store: store, isPresented: $showQuickSwitcher)
+                    .environmentObject(settings)
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.14), value: showQuickSwitcher)
         .onAppear {
             // 保存失败改用编辑区顶部的常驻横幅提醒(带「重试」「另存草稿」),不再弹挡住编辑器的模态框
             store.showsSaveFailureAlert = false
         }
         .onReceive(NotificationCenter.default.publisher(for: .shanjiToggleSidebar)) { _ in
             toggleSidebar()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .shanjiQuickSwitch)) { _ in
+            showQuickSwitcher.toggle()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -666,18 +683,14 @@ struct EditorView: View {
         .sheet(isPresented: $showHistory) {
             HistorySheet(store: store)
         }
-        .sheet(isPresented: $showAppearance) {
-            if Snapshot.inlineSheet {
-                Color.clear      // 截图验证:面板铺在主窗口里(见下面的 overlay)
-            } else {
-                AppearanceSheet()
-                    .environmentObject(settings)
-            }
+        .sheet(isPresented: Snapshot.inlineSheet ? .constant(false) : $showAppearance) {
+            AppearanceSheet(store: store)
+                .environmentObject(settings)
         }
         .overlay {
             // 独立的面板窗口离屏画不出 SwiftUI 控件;验证面板布局时把它铺进主窗口再截
             if showAppearance, Snapshot.inlineSheet {
-                AppearanceSheet()
+                AppearanceSheet(store: store)
                     .fixedSize()
                     .environmentObject(settings)
                     .padding(28)
@@ -839,6 +852,12 @@ struct EditorView: View {
                     placeholder: store.isCurrentNoteEditable ? "开始输入…\n第一行会作为标题,正文里写 #标签 可以归类" : "",
                     onTagClick: { tag in
                         store.tagFilter = store.tagFilter == tag ? nil : tag
+                    },
+                    onPasteImage: { data in
+                        store.saveImageAsset(data)
+                    },
+                    resolveAssetURL: { path in
+                        store.resolveAssetURL(path)
                     }
                 )
                 // 切换笔记时整个编辑器重建:撤销栈清空、回到顶部
@@ -942,8 +961,9 @@ struct EditorView: View {
 
     private var moreCommands: [(title: String, key: String, role: ButtonRole?, action: () -> Void)] {
         var commands: [(String, String, ButtonRole?, () -> Void)] = []
+        commands.append(("快速跳转…", "k", nil, { NotificationCenter.default.post(name: .shanjiQuickSwitch, object: nil) }))
         commands.append((isFocusMode ? "显示侧栏" : "专注模式", "\\", nil, { onToggleSidebar() }))
-        commands.append(("外观与字体…", "", nil, { showAppearance = true }))
+        commands.append(("外观与设置…", ",", nil, { showAppearance = true }))
         if !store.notes.isEmpty {
             commands.append(("随机回顾", "r", nil, { store.reviewRandom() }))
         }
@@ -977,11 +997,192 @@ struct EditorView: View {
     }
 }
 
-// MARK: - 外观与字体
+// MARK: - 快速跳转 (⌘K)
+
+struct QuickSwitcherOverlay: View {
+    @ObservedObject var store: NoteStore
+    @EnvironmentObject private var settings: EditorSettings
+    @Binding var isPresented: Bool
+    @State private var keyword = ""
+    @State private var selectedIndex = 0
+    @FocusState private var fieldFocused: Bool
+
+    private var trimmed: String { keyword.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var matches: [Note] {
+        let q = trimmed.lowercased()
+        if q.isEmpty { return Array(store.notes.prefix(12)) }
+        return Array(store.notes.filter { n in
+            n.title.lowercased().contains(q)
+            || n.preview.lowercased().contains(q)
+            || n.tags.contains { $0.lowercased().contains(q) }
+        }.prefix(12))
+    }
+
+    private var canCreateNew: Bool {
+        !trimmed.isEmpty && !matches.contains { $0.title.caseInsensitiveCompare(trimmed) == .orderedSame }
+    }
+
+    private var totalItems: Int { matches.count + (canCreateNew ? 1 : 0) }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.opacity(0.24)
+                .ignoresSafeArea()
+                .onTapGesture { isPresented = false }
+
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Color(nsColor: settings.theme.secondary))
+                    TextField("快速跳转笔记，或输入标题新建…", text: $keyword)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 15))
+                        .focused($fieldFocused)
+                        .onExitCommand { isPresented = false }
+                        .onSubmit { confirmSelection() }
+                    Text("ESC")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color(nsColor: settings.theme.secondary))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(RoundedRectangle(cornerRadius: 4).strokeBorder(Color(nsColor: settings.theme.rule), lineWidth: 1))
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 13)
+
+                Divider()
+
+                if totalItems == 0 {
+                    Text("没有匹配的笔记")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color(nsColor: settings.theme.secondary))
+                        .padding(.vertical, 24)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 2) {
+                            ForEach(Array(matches.enumerated()), id: \.element.id) { idx, note in
+                                quickRow(selected: idx == selectedIndex) {
+                                    HStack(spacing: 8) {
+                                        Text(displayTitle(note.title, hasTags: !note.tags.isEmpty))
+                                            .font(.system(size: 13, weight: .medium))
+                                            .foregroundStyle(Color(nsColor: settings.theme.text))
+                                            .lineLimit(1)
+                                        if !note.tags.isEmpty {
+                                            Text(note.tags.prefix(3).map { "#\($0)" }.joined(separator: " "))
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(Color(nsColor: settings.theme.accent))
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Text(relativeDate(note.updatedAt))
+                                            .font(.system(size: 11))
+                                            .monospacedDigit()
+                                            .foregroundStyle(Color(nsColor: settings.theme.secondary))
+                                    }
+                                } action: {
+                                    jumpTo(note)
+                                }
+                            }
+                            if canCreateNew {
+                                quickRow(selected: selectedIndex == matches.count) {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "plus.circle.fill")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(Color(nsColor: settings.theme.accent))
+                                        Text("新建「\(trimmed)」")
+                                            .font(.system(size: 13, weight: .medium))
+                                            .foregroundStyle(Color(nsColor: settings.theme.text))
+                                        Spacer()
+                                        Text("回车创建")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(Color(nsColor: settings.theme.secondary))
+                                    }
+                                } action: {
+                                    createAndClose()
+                                }
+                            }
+                        }
+                        .padding(8)
+                    }
+                    .frame(maxHeight: 300)
+                }
+            }
+            .frame(width: 520)
+            .background(Color(nsColor: settings.theme.surface))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Color(nsColor: settings.theme.rule), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.22), radius: 24, y: 12)
+            .padding(.top, 84)
+            .onKeyPress(.upArrow) {
+                if totalItems > 0 { selectedIndex = (selectedIndex - 1 + totalItems) % totalItems }
+                return .handled
+            }
+            .onKeyPress(.downArrow) {
+                if totalItems > 0 { selectedIndex = (selectedIndex + 1) % totalItems }
+                return .handled
+            }
+            .onKeyPress(.escape) {
+                isPresented = false
+                return .handled
+            }
+        }
+        .onAppear {
+            selectedIndex = 0
+            DispatchQueue.main.async { fieldFocused = true }
+        }
+        .onChange(of: keyword) { _, _ in selectedIndex = 0 }
+    }
+
+    private func quickRow<Content: View>(selected: Bool, @ViewBuilder content: () -> Content, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            content()
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(selected ? Color(nsColor: settings.theme.accent).opacity(0.14) : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func confirmSelection() {
+        if matches.indices.contains(selectedIndex) {
+            jumpTo(matches[selectedIndex])
+        } else if canCreateNew {
+            createAndClose()
+        }
+    }
+
+    private func jumpTo(_ note: Note) {
+        if store.select(note.id) {
+            isPresented = false
+            NotificationCenter.default.post(name: .shanjiFocusEditor, object: nil)
+        }
+    }
+
+    private func createAndClose() {
+        if store.createNote(titled: trimmed) {
+            isPresented = false
+            NotificationCenter.default.post(name: .shanjiFocusEditor, object: nil)
+        }
+    }
+}
+
+// MARK: - 外观与设置
 
 struct AppearanceSheet: View {
+    @ObservedObject var store: NoteStore
     @EnvironmentObject private var settings: EditorSettings
     @Environment(\.dismiss) private var dismiss
+    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @State private var loginItemNote = ""
 
     /// 预览用的示例:把标题、清单、强调、代码、引用都带上
     private static let sample = """
@@ -993,17 +1194,23 @@ struct AppearanceSheet: View {
     > 上线前记得通知客服。
     """
 
+    private var displayFolderPath: String {
+        let path = store.folder.path
+        let home = NSHomeDirectory()
+        return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("外观与字体")
+                Text("外观与设置")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
                 Button("完成") { dismiss() }
             }
             // 预览用的就是编辑器本体,所见即所得
             NoteEditor(text: .constant(Self.sample), isFocused: .constant(false), settings: settings, isEnabled: false)
-                .frame(height: 196)
+                .frame(height: 190)
                 .background(Color(nsColor: settings.theme.background))
                 .clipShape(RoundedRectangle(cornerRadius: 10))
                 .overlay(
@@ -1020,12 +1227,73 @@ struct AppearanceSheet: View {
             .pickerStyle(.segmented)
             sliderRow("字号", value: $settings.fontSize, range: EditorSettings.sizeRange)
             sliderRow("行距", value: $settings.lineSpacing, range: EditorSettings.spacingRange)
-            Text("改动即时生效,自动记住。")
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Text("笔记目录")
+                    .font(.system(size: 12))
+                    .frame(width: 56, alignment: .leading)
+                Text(displayFolderPath)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Button("访达") {
+                    NSWorkspace.shared.open(store.folder)
+                }
+                .controlSize(.small)
+                Button("更改…") { pickFolder() }
+                    .controlSize(.small)
+            }
+            HStack {
+                Toggle("登录时自动启动闪记", isOn: Binding(
+                    get: { launchAtLogin },
+                    set: { toggleLaunchAtLogin($0) }
+                ))
+                .font(.system(size: 12))
+                Spacer()
+                if !loginItemNote.isEmpty {
+                    Text(loginItemNote)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text("可将笔记目录选到 iCloud Drive 实现多台 Mac 自动同步；改动即时生效。")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
         }
         .padding(20)
-        .frame(width: 500)
+        .frame(width: 520)
+    }
+
+    private func pickFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = store.folder
+        panel.prompt = "选择目录"
+        if panel.runModal() == .OK, let url = panel.url {
+            _ = store.switchFolder(to: url)
+        }
+    }
+
+    private func toggleLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+            loginItemNote = ""
+        } catch {
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+            loginItemNote = "需移入「应用程序」后开启"
+        }
     }
 
     private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {

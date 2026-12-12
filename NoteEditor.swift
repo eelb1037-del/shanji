@@ -108,6 +108,9 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
     var currentSelection: (() -> NSRange)?
     /// 外观或主题色板变化后回调(用于刷新光标色、选区色、默认输入色)
     var onPaletteChange: (() -> Void)?
+    /// 解析相对附件路径(由 NoteStore 注入,限定在笔记目录内)
+    var resolveAssetURL: ((String) -> URL?)?
+    private let imageCache = NSCache<NSString, NSImage>()
 
     private(set) var lines: [Line] = []
     private var restyling = false
@@ -396,6 +399,12 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         case .code:
             indent = 14; tailIndent = -14
             base.font = monoFont
+        case .image(_, let path):
+            before = 6; after = 6
+            base.color = theme.dim
+            if !line.revealed, let img = cachedImage(for: path) {
+                minHeight = imageDisplaySize(for: img).height
+            }
         case .plain:
             break
         }
@@ -604,16 +613,42 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         return false
     }
 
+    private func cachedImage(for path: String) -> NSImage? {
+        guard let url = resolveAssetURL?(path) else { return nil }
+        let key = url.path as NSString
+        if let hit = imageCache.object(forKey: key) { return hit }
+        guard let img = NSImage(contentsOf: url), img.size.width > 0, img.size.height > 0 else { return nil }
+        imageCache.setObject(img, forKey: key)
+        return img
+    }
+
+    private func imageDisplaySize(for image: NSImage, maxWidth: CGFloat = 560, maxHeight: CGFloat = 260) -> NSSize {
+        let w = image.size.width, h = image.size.height
+        guard w > 0, h > 0 else { return NSSize(width: 120, height: 80) }
+        let scale = min(1, min(maxWidth / w, maxHeight / h))
+        return NSSize(width: max(32, (w * scale).rounded()), height: max(32, (h * scale).rounded()))
+    }
+
     /// 上下移动落进了块级前缀标记里:返回应当落到的位置(前缀之后,正文开头),渲染状态不闪。
-    /// 整行都是标记的(分隔线、围栏)不挪,光标进去就显示原文
+    /// 整行都是标记的(分隔线、围栏、图片)不挪,光标进去就显示原文
     func snappedSelection(_ sel: NSRange) -> NSRange? {
         guard sel.length == 0, let i = lineIndex(forCaret: sel.location) else { return nil }
         let line = lines[i]
-        if line.style.kind == .rule || line.style.kind == .codeFence { return nil }
+        switch line.style.kind {
+        case .rule, .codeFence, .image: return nil
+        default: break
+        }
         for r in blockHiddenRanges(line) where sel.location >= r.location && sel.location < NSMaxRange(r) {
             return NSRange(location: NSMaxRange(r), length: 0)
         }
         return nil
+    }
+
+    /// ⌘ 点击的位置是不是图片行
+    func imageURL(at index: Int) -> URL? {
+        guard let i = lineIndex(forCaret: index),
+              case .image(_, let path) = lines[i].style.kind else { return nil }
+        return resolveAssetURL?(path)
     }
 
     /// ⌘ 点击的位置是不是链接
@@ -680,6 +715,19 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
                 if isStart && !line.revealed {
                     self.drawCheckbox(NSRect(x: line.indent + 1, y: used.midY - self.markerSide / 2, width: self.markerSide, height: self.markerSide),
                                  checked: checked, theme: theme, origin: origin)
+                }
+            case .image(_, let path):
+                if isStart && !line.revealed, let img = self.cachedImage(for: path) {
+                    let size = self.imageDisplaySize(for: img, maxWidth: width)
+                    let box = NSRect(x: origin.x, y: origin.y + rect.minY, width: size.width, height: size.height)
+                    NSGraphicsContext.saveGraphicsState()
+                    NSBezierPath(cgPath: roundedPath(box, radius: 8, top: true, bottom: true)).addClip()
+                    img.draw(in: box, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+                    NSGraphicsContext.restoreGraphicsState()
+                    theme.rule.setStroke()
+                    let border = NSBezierPath(cgPath: roundedPath(box.insetBy(dx: 0.5, dy: 0.5), radius: 8, top: true, bottom: true))
+                    border.lineWidth = 1
+                    border.stroke()
                 }
             default:
                 break
@@ -829,14 +877,51 @@ final class NoteTextView: NSTextView {
                                        options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs)
     }
 
-    // 勾选框可点(不动光标);⌘ 点击打开链接或按标签筛选
+    // 勾选框可点(不动光标);⌘ 点击打开链接、图片或按标签筛选
     var onTagClick: ((String) -> Void)?
+    /// 粘贴图片回调:把 PNG 数据存到 .assets/ 并返回相对路径
+    var onPasteImage: ((Data) -> String?)?
+
+    override func paste(_ sender: Any?) {
+        if isEditable, let onPasteImage, let pngData = Self.imageDataFromPasteboard(.general) {
+            if let relPath = onPasteImage(pngData) {
+                let sel = selectedRange()
+                let ns = string as NSString
+                let needsLeadingNewline = sel.location > 0 && ns.character(at: sel.location - 1) != 10
+                let prefix = needsLeadingNewline ? "\n" : ""
+                insertText("\(prefix)![](\(relPath))\n", replacementRange: sel)
+                return
+            }
+        }
+        super.paste(sender)
+    }
+
+    /// 从剪贴板提取图片 PNG 数据(仅当剪贴板不含纯文本时,避免误截富文本粘贴)
+    static func imageDataFromPasteboard(_ pb: NSPasteboard) -> Data? {
+        if let text = pb.string(forType: .string), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // 若复制的是本地图片文件 URL,也允许作为图片粘贴;否则按纯文本粘贴
+            let hasFileURL = pb.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+            if !hasFileURL { return nil }
+        }
+        if let png = pb.data(forType: .png), !png.isEmpty { return png }
+        if let image = NSImage(pasteboard: pb),
+           let tiff = image.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            return png
+        }
+        return nil
+    }
 
     override func mouseDown(with event: NSEvent) {
         if event.modifierFlags.contains(.command), let styler, let container = textContainer, let lm = layoutManager {
             let index = characterIndex(at: event, lm: lm, container: container)
             if let url = styler.link(at: index) {
                 NSWorkspace.shared.open(url)
+                return
+            }
+            if let imgURL = styler.imageURL(at: index) {
+                NSWorkspace.shared.open(imgURL)
                 return
             }
             if let tag = styler.tag(at: index) {
@@ -1105,10 +1190,14 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
     }
 
     func update(text: Binding<String>, isFocused: Binding<Bool>, isEnabled: Bool, placeholder: String,
-                onTagClick: ((String) -> Void)? = nil) {
+                onTagClick: ((String) -> Void)? = nil,
+                onPasteImage: ((Data) -> String?)? = nil,
+                resolveAssetURL: ((String) -> URL?)? = nil) {
         textBinding = text
         focusBinding = isFocused
         textView.onTagClick = onTagClick
+        textView.onPasteImage = onPasteImage
+        styler.resolveAssetURL = resolveAssetURL
         let value = text.wrappedValue
         if textView.string != value {
             // 外部赋值(恢复版本、吸收外部修改、切换笔记):整体替换,撤销栈清空
@@ -1230,10 +1319,13 @@ struct NoteEditor: NSViewRepresentable {
     var isEnabled = true
     var placeholder = ""
     var onTagClick: ((String) -> Void)? = nil
+    var onPasteImage: ((Data) -> String?)? = nil
+    var resolveAssetURL: ((String) -> URL?)? = nil
 
     func makeCoordinator() -> NoteEditorController { NoteEditorController(settings: settings) }
     func makeNSView(context: Context) -> NSScrollView { context.coordinator.scrollView }
     func updateNSView(_ nsView: NSScrollView, context: Context) {
-        context.coordinator.update(text: $text, isFocused: $isFocused, isEnabled: isEnabled, placeholder: placeholder, onTagClick: onTagClick)
+        context.coordinator.update(text: $text, isFocused: $isFocused, isEnabled: isEnabled, placeholder: placeholder,
+                                   onTagClick: onTagClick, onPasteImage: onPasteImage, resolveAssetURL: resolveAssetURL)
     }
 }

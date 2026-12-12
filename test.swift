@@ -57,6 +57,8 @@ struct RunTests {
               "预览自动剥离 Markdown 标记")
         check(previewLine("清单\n- [ ] 买牛奶") == "☐ 买牛奶" && previewLine("清单\n- [x] 买咖啡") == "☑ 买咖啡",
               "预览把清单前缀转为方框")
+        check(previewLine("标题\n![](.assets/pic.png)") == "[图片]",
+              "预览把独立图片转为 [图片]")
         check(displayTitle("周会记录 #工作 #产品", hasTags: true) == "周会记录"
               && displayTitle("#纯标签标题", hasTags: true) == "#纯标签标题",
               "侧栏标题去除末尾重复标签且不清空纯标签标题")
@@ -322,6 +324,23 @@ struct RunTests {
         check(!store5.exportBackupSync(to: occupied) && (try? Data(contentsOf: keep)) == Data([42]),
               "无法替换备份目标时保留原目标")
 
+        // 17b) 切换笔记目录、带标题新建、图片附件存取与路径穿越防护
+        let altDir = dir.appendingPathComponent("alt-notes", isDirectory: true)
+        let folderDefaults = MemoryDefaults()
+        let store6 = NoteStore(directory: dir.appendingPathComponent("orig-notes", isDirectory: true), defaults: folderDefaults)
+        store6.showsSaveFailureAlert = false
+        check(store6.createNote(titled: "快速新建标题") && store6.currentNote?.title == "快速新建标题",
+              "快速跳转:带标题新建笔记并自动命名")
+        let fakePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        let relAsset = store6.saveImageAsset(fakePNG)
+        check(relAsset?.hasPrefix(".assets/img-") == true
+              && relAsset.flatMap { store6.resolveAssetURL($0) } != nil
+              && store6.resolveAssetURL("../../etc/passwd") == nil,
+              "图片附件:存到 .assets/ 且拦截路径穿越")
+        check(store6.switchFolder(to: altDir) && store6.folder.standardizedFileURL == altDir.standardizedFileURL
+              && folderDefaults.string(forKey: NoteStore.customFolderKey) == altDir.standardizedFileURL.path,
+              "切换目录:更新路径并持久化偏好")
+
         // 18) 编辑器样式解析(纯逻辑;EditorStyle.swift)
         func eq(_ a: NSRange, _ loc: Int, _ len: Int) -> Bool { a.location == loc && a.length == len }
         let h = MarkdownParser.line("# 一级标题", isTitle: false)
@@ -351,6 +370,10 @@ struct RunTests {
         check(MarkdownParser.line("- [x] done", isTitle: true).kind == .checklist(checked: true), "解析:清单行不当标题放大")
         check(MarkdownParser.line("> 引用开头", isTitle: true).kind == .quote, "解析:引用行不当标题放大")
         check(MarkdownParser.line("a-b 不是列表", isTitle: false).kind == .plain, "解析:行中短横不是列表")
+        let imgText = "![架构图](.assets/a.png)"
+        let imgLine = MarkdownParser.line(imgText, isTitle: false)
+        check(imgLine.kind == .image(alt: "架构图", path: ".assets/a.png") && eq(imgLine.hiddenMarks[0], 0, (imgText as NSString).length),
+              "解析:独立图片行整行可隐藏")
 
         func kinds(_ s: String) -> [String] {
             MarkdownParser.inline(s).map { c -> String in

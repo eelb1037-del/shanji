@@ -47,7 +47,8 @@ enum Snapshot {
                 window.makeKeyAndOrderFront(nil)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                     capture(window, to: output)
-                    NSApp.terminate(nil)
+                    // 直接退出进程:如果截的是带模态面板的状态,NSApp.terminate 会被系统拦截导致进程永久挂起
+                    exit(0)
                 }
             }
         }
