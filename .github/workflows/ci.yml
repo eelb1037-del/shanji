@@ -24,3 +24,4 @@ jobs:
         with:
           name: Shanji-app
           path: build/闪记.app
+          retention-days: 2
