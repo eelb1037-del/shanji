@@ -53,6 +53,13 @@ struct RunTests {
               "CRLF 归一:标题不拿整篇")
         check(previewLine("标题\n\n  正文第一段 ") == "正文第一段",
               "预览取第二段")
+        check(previewLine("标题\n今天把**重点**和`代码`与[链接](https://a.com)整理好") == "今天把重点和代码与链接整理好",
+              "预览自动剥离 Markdown 标记")
+        check(previewLine("清单\n- [ ] 买牛奶") == "☐ 买牛奶" && previewLine("清单\n- [x] 买咖啡") == "☑ 买咖啡",
+              "预览把清单前缀转为方框")
+        check(displayTitle("周会记录 #工作 #产品", hasTags: true) == "周会记录"
+              && displayTitle("#纯标签标题", hasTags: true) == "#纯标签标题",
+              "侧栏标题去除末尾重复标签且不清空纯标签标题")
         check(slug("会议/纪要: 下周?").contains("会议") && !slug("a/b").contains("/"),
               "文件名安全化")
         check(slug(".config 备忘") == "config 备忘" && !slug(".x").hasPrefix("."),
@@ -353,13 +360,15 @@ struct RunTests {
                 case .italic: return "italic"
                 case .strike: return "strike"
                 case .link(let u): return "link(\(u))"
+                case .tag(let t): return "tag(\(t))"
                 }
             }
         }
         check(kinds("**粗** *斜* ~~删~~ `码`") == ["code", "bold", "italic", "strike"], "行内:代码优先,其后粗/斜/删")
+        check(kinds("记录 #工作 和 #ffffff") == ["tag(工作)"], "行内:标签高亮且排除十六进制色值")
         let li = MarkdownParser.inline("[苹果](https://apple.com)")
-        check(li.count == 1 && li[0].kind == .link("https://apple.com") && eq(li[0].dimMarks[0], 0, 1)
-              && eq(li[0].hiddenMarks[0], 3, 20), "行内:Markdown 链接隐藏地址")
+        check(li.count == 1 && li[0].kind == .link("https://apple.com") && li[0].hiddenMarks.count == 2
+              && eq(li[0].hiddenMarks[0], 0, 1) && eq(li[0].hiddenMarks[1], 3, 20), "行内:Markdown 链接收起左右标记与地址")
         // 系统的链接识别器给 www. 开头的地址补的协议和结尾斜杠因 macOS 版本而异,
         // 只校验识别出了两处、地址主体是对的
         let bare = kinds("看 https://example.com/a 和 www.apple.com")
@@ -714,6 +723,37 @@ struct RunTests {
         let r3 = tv.selectedRange()
         check(hit1 && hit2 && hit3 && r1.location == 0 && r2.location == 6 && r3.location == 0,
               "编辑器:页内查找定位与循环跳转", { "r1=\(r1) r2=\(r2) r3=\(r3)" })
+
+        // Live Preview:行内标记默认收起,光标移入才显形;链接不残留孤立 [
+        doc = "看 **重点** 和 [苹果](https://apple.com) #工作"
+        load(doc, caret: 0)
+        let boldStart = ns(doc).range(of: "**重点**").location
+        let linkOpen = ns(doc).range(of: "[").location
+        let tagPos = ns(doc).range(of: "#工作").location
+        check(isHidden(boldStart) && isHidden(boldStart + 4) && !isHidden(boldStart + 2)
+              && isHidden(linkOpen), "编辑器:行内加粗与链接左括号在非聚焦态收起", { "" })
+        tv.setSelectedRange(NSRange(location: boldStart + 2, length: 0))
+        settle()
+        check(!isHidden(boldStart) && !isHidden(boldStart + 4) && isHidden(linkOpen),
+              "编辑器:光标进入行内加粗时只展开该处标记", { "" })
+        check(c.styler.tag(at: tagPos) == "工作", "编辑器:正文标签可被 ⌘ 点击识别", { String(describing: c.styler.tag(at: tagPos)) })
+
+        // 已勾选待办柔和删除线 + ⇧⌘L 切换清单
+        load("- [x] 已完成事项", caret: 8)
+        let strikeVal = tv.textStorage!.attribute(.strikethroughStyle, at: 7, effectiveRange: nil) as? Int
+        check(strikeVal == NSUnderlineStyle.single.rawValue, "编辑器:已勾选待办项正文带删除线", { String(describing: strikeVal) })
+        load("普通待办", caret: 2)
+        tv.toggleChecklist()
+        let step1 = tv.string
+        tv.toggleChecklist()
+        let step2 = tv.string
+        tv.toggleChecklist()
+        let step3 = tv.string
+        check(step1 == "- [ ] 普通待办" && step2 == "- [x] 普通待办" && step3 == "普通待办",
+              "编辑器:⇧⌘L 在普通/未勾/已勾间循环切换", { "\(step1) | \(step2) | \(step3)" })
+
+        // 关闭自动安全区插值,避免首行标题被滚出视口
+        check(!c.scrollView.automaticallyAdjustsContentInsets, "编辑器:关闭滚动视图自动安全区插值", { "" })
         win.orderOut(nil)
     }
 

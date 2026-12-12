@@ -4,7 +4,7 @@
 // 围栏这类「标记」在光标不在时换成 0.1pt 字体(宽度≈0,不占位),由布局管理器在原位画
 // 圆点/勾选框/序号/横线;光标一进入标记范围就恢复成淡色原文。全程只改属性,不动字符。
 //
-// 坐标约定:文本视图不翻转(y 向上),所有行矩形都是「文字容器坐标」,画的时候加上 origin。
+// 坐标约定:NSTextView 为翻转坐标(isFlipped == true, y 向下),所有行矩形都是「文字容器坐标」,画的时候加上 origin。
 
 import AppKit
 import SwiftUI
@@ -14,13 +14,15 @@ extension NSAttributedString.Key {
     static let noteLink = NSAttributedString.Key("shanji.link")
     /// 行内代码(背景由布局管理器画)
     static let noteCode = NSAttributedString.Key("shanji.code")
+    /// 行内标签,值是标签名(⌘ 点击筛选)
+    static let noteTag = NSAttributedString.Key("shanji.tag")
 }
 
 /// 隐藏标记用的字体:0.1pt。实测 6 个字符只占 0.2pt,且不影响行高
 private let hiddenFont = NSFont.systemFont(ofSize: 0.1)
 /// 上样式时归本文件管的属性键;其余键(输入法组词标注等)不碰
 private let managedKeys: [NSAttributedString.Key] = [
-    .font, .foregroundColor, .underlineStyle, .underlineColor, .strikethroughStyle, .paragraphStyle, .noteLink, .noteCode,
+    .font, .foregroundColor, .underlineStyle, .underlineColor, .strikethroughStyle, .paragraphStyle, .noteLink, .noteCode, .noteTag,
 ]
 
 /// 汉字、假名、全角标点:系统字体(SF)里没有这些字形。返回占用的 UTF-16 单元数,0 表示不是
@@ -63,21 +65,21 @@ struct ResolvedColors {
     }
 }
 
-/// 只圆上下两端的圆角矩形(AppKit 坐标,y 向上)
+/// 只圆上下两端的圆角矩形(翻转坐标,y 向下:minY 为顶,maxY 为底)
 private func roundedPath(_ rect: NSRect, radius: CGFloat, top: Bool, bottom: Bool) -> CGPath {
     let path = CGMutablePath()
-    let rb = bottom ? radius : 0, rt = top ? radius : 0
+    let rt = top ? radius : 0, rb = bottom ? radius : 0
     func turn(_ corner: CGPoint, _ next: CGPoint, _ r: CGFloat) {
         if r > 0 { path.addArc(tangent1End: corner, tangent2End: next, radius: r) } else { path.addLine(to: corner) }
     }
-    path.move(to: NSPoint(x: rect.minX + rb, y: rect.minY))
-    turn(NSPoint(x: rect.maxX, y: rect.minY), NSPoint(x: rect.maxX, y: rect.minY + rb), rb)
-    path.addLine(to: NSPoint(x: rect.maxX, y: rect.maxY - rt))
-    turn(NSPoint(x: rect.maxX, y: rect.maxY), NSPoint(x: rect.maxX - rt, y: rect.maxY), rt)
-    path.addLine(to: NSPoint(x: rect.minX + rt, y: rect.maxY))
-    turn(NSPoint(x: rect.minX, y: rect.maxY), NSPoint(x: rect.minX, y: rect.maxY - rt), rt)
-    path.addLine(to: NSPoint(x: rect.minX, y: rect.minY + rb))
-    turn(NSPoint(x: rect.minX, y: rect.minY), NSPoint(x: rect.minX + rb, y: rect.minY), rb)
+    path.move(to: NSPoint(x: rect.minX + rt, y: rect.minY))
+    turn(NSPoint(x: rect.maxX, y: rect.minY), NSPoint(x: rect.maxX, y: rect.minY + rt), rt)
+    path.addLine(to: NSPoint(x: rect.maxX, y: rect.maxY - rb))
+    turn(NSPoint(x: rect.maxX, y: rect.maxY), NSPoint(x: rect.maxX - rb, y: rect.maxY), rb)
+    path.addLine(to: NSPoint(x: rect.minX + rb, y: rect.maxY))
+    turn(NSPoint(x: rect.minX, y: rect.maxY), NSPoint(x: rect.minX, y: rect.maxY - rb), rb)
+    path.addLine(to: NSPoint(x: rect.minX, y: rect.minY + rt))
+    turn(NSPoint(x: rect.minX, y: rect.minY), NSPoint(x: rect.minX + rt, y: rect.minY), rt)
     path.closeSubpath()
     return path
 }
@@ -91,7 +93,8 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         var style = LineStyle(range: NSRange(location: 0, length: 0))
         var inlines: [InlineStyle] = []
         var inCodeAfter = false         // 过了这一行之后是否在围栏代码块里
-        var revealed = false            // 隐藏标记当前是否显示着(光标在里面)
+        var revealed = false            // 块级隐藏标记当前是否显示着(光标在里面)
+        var revealedInlines: [Bool] = [] // 各行内隐藏标记当前是否显示着(按行内元素独立显隐)
         var hasHidden = false
         var indent: CGFloat = 0         // 标记槽的起点(嵌套缩进)
         var slot: CGFloat = 0           // 标记槽宽;正文从 indent + slot 开始
@@ -236,8 +239,10 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         let sel = currentSelection?() ?? lastSelection
         for k in start..<min(i, lines.count) where lines[k].hasHidden {
             let revealed = isRevealed(lines[k], sel)
-            if revealed != lines[k].revealed {
+            let inlineMask = inlineRevealMask(lines[k], sel)
+            if revealed != lines[k].revealed || inlineMask != lines[k].revealedInlines {
                 lines[k].revealed = revealed
+                lines[k].revealedInlines = inlineMask
                 apply(lines[k], in: s, storage: storage)
             }
         }
@@ -305,6 +310,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         line.hasHidden = !style.hiddenMarks.isEmpty
         if !wasInCode, style.kind != .codeFence {
             line.inlines = MarkdownParser.inline(text)
+            line.revealedInlines = Array(repeating: false, count: line.inlines.count)
             for inl in line.inlines where !inl.hiddenMarks.isEmpty { line.hasHidden = true }
         }
         switch style.kind {
@@ -360,6 +366,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         var strike = false
         var code = false
         var link: String? = nil
+        var tag: String? = nil
     }
 
     private func apply(_ line: Line, in s: NSString, storage: NSTextStorage) {
@@ -368,7 +375,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         let theme = colors
         let kind = line.style.kind
         var base = Run(font: bodyFont, color: theme.text)
-        var before: CGFloat = 0, after: CGFloat = 0, indent: CGFloat = 0, minHeight: CGFloat = 0
+        var before: CGFloat = 0, after: CGFloat = 0, indent: CGFloat = 0, tailIndent: CGFloat = 0, minHeight: CGFloat = 0
         switch kind {
         case .title:
             base.font = titleFont
@@ -384,9 +391,10 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
             before = 8; after = 8; minHeight = 1
             base.color = theme.dim
         case .codeFence:
-            before = 3; after = 3; minHeight = 1
+            before = 3; after = 3; indent = 14; tailIndent = -14; minHeight = 1
             base.color = theme.dim
         case .code:
+            indent = 14; tailIndent = -14
             base.font = monoFont
         case .plain:
             break
@@ -398,11 +406,8 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         }
         if kind != .code {
             for r in line.style.dimMarks { dim(r) }
-            for inl in line.inlines {
-                // textRange 是去掉两侧标记(和链接地址)之后的正文
-                let start = inl.dimMarks.first.map(NSMaxRange) ?? inl.range.location
-                let end = inl.hiddenMarks.first?.location ?? NSMaxRange(inl.range)
-                let textRange = NSRange(location: start, length: max(0, end - start))
+            for (idx, inl) in line.inlines.enumerated() {
+                let textRange = inl.textRange
                 switch inl.kind {
                 case .code:
                     guard NSMaxRange(textRange) <= n else { continue }
@@ -411,6 +416,12 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
                     guard NSMaxRange(inl.range) <= n else { continue }
                     for i in inl.range.location..<NSMaxRange(inl.range) { runs[i].link = url }
                     for i in textRange.location..<NSMaxRange(textRange) { runs[i].color = theme.link; runs[i].underline = true }
+                case .tag(let name):
+                    guard NSMaxRange(inl.range) <= n else { continue }
+                    for i in inl.range.location..<NSMaxRange(inl.range) {
+                        runs[i].color = theme.accent
+                        runs[i].tag = name
+                    }
                 case .bold:
                     guard NSMaxRange(textRange) <= n else { continue }
                     for i in textRange.location..<NSMaxRange(textRange) { runs[i].font = boldFont }
@@ -422,13 +433,30 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
                     for i in textRange.location..<NSMaxRange(textRange) { runs[i].strike = true }
                 }
                 for r in inl.dimMarks { dim(r) }
-                for r in inl.hiddenMarks { dim(r) }
+                let inlRevealed = idx < line.revealedInlines.count && line.revealedInlines[idx]
+                for r in inl.hiddenMarks where r.location >= 0 && NSMaxRange(r) <= n {
+                    for i in r.location..<NSMaxRange(r) {
+                        if inlRevealed {
+                            runs[i].color = theme.dim
+                        } else {
+                            runs[i].font = hiddenFont
+                            runs[i].color = .clear
+                            runs[i].underline = false
+                            runs[i].code = false
+                        }
+                    }
+                }
+            }
+            // 已勾选待办项:正文柔和淡化并加删除线,与未完成项一眼分层
+            if case .checklist(checked: true) = kind, let prefixEnd = line.style.hangIndentAt, prefixEnd < n {
+                for i in prefixEnd..<n where runs[i].font.pointSize > 5 {
+                    runs[i].color = theme.secondary
+                    runs[i].strike = true
+                }
             }
         }
-        // 隐藏标记:光标不在就缩成 0.1pt;光标进来了显示成淡色原文
-        var hidden = line.style.hiddenMarks
-        for inl in line.inlines { hidden.append(contentsOf: inl.hiddenMarks) }
-        for r in hidden where r.location >= 0 && NSMaxRange(r) <= n {
+        // 块级隐藏标记(列表/引用前缀、分隔线、代码围栏):光标不在就缩成 0.1pt;光标进来了显示成淡色原文
+        for r in line.style.hiddenMarks where r.location >= 0 && NSMaxRange(r) <= n {
             for i in r.location..<NSMaxRange(r) {
                 if line.revealed {
                     runs[i].color = theme.dim
@@ -453,7 +481,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
             i += max(width, 1)
         }
 
-        let para = paragraphStyle(before: before, after: after, indent: indent, minHeight: minHeight)
+        let para = paragraphStyle(before: before, after: after, indent: indent, tailIndent: tailIndent, minHeight: minHeight)
         i = 0
         while i < n {
             var j = i + 1
@@ -463,8 +491,8 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         }
     }
 
-    private func paragraphStyle(before: CGFloat, after: CGFloat, indent: CGFloat, minHeight: CGFloat) -> NSParagraphStyle {
-        let key = "\(settings.lineSpacing)|\(before)|\(after)|\(indent)|\(minHeight)"
+    private func paragraphStyle(before: CGFloat, after: CGFloat, indent: CGFloat, tailIndent: CGFloat, minHeight: CGFloat) -> NSParagraphStyle {
+        let key = "\(settings.lineSpacing)|\(before)|\(after)|\(indent)|\(tailIndent)|\(minHeight)"
         if let p = paraCache[key] { return p }
         let p = NSMutableParagraphStyle()
         p.lineSpacing = settings.lineSpacing
@@ -472,6 +500,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         p.paragraphSpacing = after
         p.headIndent = indent
         p.firstLineHeadIndent = indent
+        if tailIndent != 0 { p.tailIndent = tailIndent }
         if minHeight > 0 { p.minimumLineHeight = minHeight }
         let frozen = p.copy() as! NSParagraphStyle
         paraCache[key] = frozen
@@ -488,6 +517,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         if run.strike { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
         if run.code { attrs[.noteCode] = true }
         if let link = run.link { attrs[.noteLink] = link }
+        if let tag = run.tag { attrs[.noteTag] = tag }
 
         var effective = NSRange()
         let existing = storage.attributes(at: range.location, longestEffectiveRange: &effective, in: range)
@@ -517,8 +547,10 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         let s = storage.string as NSString
         for i in candidates where lines[i].hasHidden {
             let revealed = isRevealed(lines[i], sel)
-            if revealed != lines[i].revealed {
+            let inlineMask = inlineRevealMask(lines[i], sel)
+            if revealed != lines[i].revealed || inlineMask != lines[i].revealedInlines {
                 lines[i].revealed = revealed
+                lines[i].revealedInlines = inlineMask
                 apply(lines[i], in: s, storage: storage)
             }
         }
@@ -538,15 +570,22 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         return low...high
     }
 
-    private func hiddenRanges(_ line: Line) -> [NSRange] {
-        var result = line.style.hiddenMarks.map { NSRange(location: line.range.location + $0.location, length: $0.length) }
-        for inl in line.inlines {
-            result.append(contentsOf: inl.hiddenMarks.map { NSRange(location: line.range.location + $0.location, length: $0.length) })
-        }
-        return result
+    private func blockHiddenRanges(_ line: Line) -> [NSRange] {
+        line.style.hiddenMarks.map { NSRange(location: line.range.location + $0.location, length: $0.length) }
     }
 
-    /// 光标落在标记内部或紧贴左边界 → 显示;选区压到 → 显示。
+    private func inlineRevealMask(_ line: Line, _ sel: NSRange) -> [Bool] {
+        line.inlines.map { inl in
+            guard !inl.hiddenMarks.isEmpty else { return false }
+            let abs = NSRange(location: line.range.location + inl.range.location, length: inl.range.length)
+            if sel.length > 0 {
+                return NSIntersectionRange(sel, abs).length > 0
+            }
+            return sel.location >= abs.location && sel.location <= NSMaxRange(abs)
+        }
+    }
+
+    /// 光标落在块级标记内部或紧贴左边界 → 显示;选区压到 → 显示。
     /// 围栏行跟着整个代码块走:光标在代码块里(含围栏行)就显示
     private func isRevealed(_ line: Line, _ sel: NSRange) -> Bool {
         if line.style.kind == .codeFence, let i = lines.firstIndex(where: { $0.range.location == line.range.location }) {
@@ -555,7 +594,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
             return NSIntersectionRange(sel, block).length > 0
                 || (sel.location >= block.location && sel.location <= NSMaxRange(block))
         }
-        for r in hiddenRanges(line) {
+        for r in blockHiddenRanges(line) {
             if sel.length > 0 {
                 if NSIntersectionRange(sel, r).length > 0 { return true }
             } else if sel.location >= r.location && sel.location < NSMaxRange(r) {
@@ -565,13 +604,13 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         return false
     }
 
-    /// 上下移动落进了标记里:返回应当落到的位置(标记之后,正文开头),渲染状态不闪。
+    /// 上下移动落进了块级前缀标记里:返回应当落到的位置(前缀之后,正文开头),渲染状态不闪。
     /// 整行都是标记的(分隔线、围栏)不挪,光标进去就显示原文
     func snappedSelection(_ sel: NSRange) -> NSRange? {
         guard sel.length == 0, let i = lineIndex(forCaret: sel.location) else { return nil }
         let line = lines[i]
         if line.style.kind == .rule || line.style.kind == .codeFence { return nil }
-        for r in hiddenRanges(line) where sel.location >= r.location && sel.location < NSMaxRange(r) {
+        for r in blockHiddenRanges(line) where sel.location >= r.location && sel.location < NSMaxRange(r) {
             return NSRange(location: NSMaxRange(r), length: 0)
         }
         return nil
@@ -582,6 +621,12 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         guard let storage, (storage.string as NSString).length > 0 else { return nil }
         let value = storage.attribute(.noteLink, at: min(index, storage.length - 1), effectiveRange: nil) as? String
         return value.flatMap(URL.init(string:))
+    }
+
+    /// ⌘ 点击的位置是不是标签
+    func tag(at index: Int) -> String? {
+        guard let storage, (storage.string as NSString).length > 0 else { return nil }
+        return storage.attribute(.noteTag, at: min(index, storage.length - 1), effectiveRange: nil) as? String
     }
 
     /// 某行勾选框的矩形(文字容器坐标);不是未显形的清单行返回 nil
@@ -640,15 +685,19 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
                 break
             }
             guard !line.inlines.isEmpty else { return }
-            // 行内代码的底色:按视觉行分段,折行时不会连成一大块
+            // 行内代码的底色:按视觉行分段,且只包住字形本体高度(不把 lineSpacing 算进去)
             let inLine = NSIntersectionRange(chars, line.range)
             guard inLine.length > 0 else { return }
             let codeColor = theme.codeBackground
+            let textHeight = ceil(self.bodyFont.ascender - self.bodyFont.descender + self.bodyFont.leading)
             storage.enumerateAttribute(.noteCode, in: inLine) { value, r, _ in
                 guard value != nil else { return }
                 let g = lm.glyphRange(forCharacterRange: r, actualCharacterRange: nil)
                 lm.enumerateEnclosingRects(forGlyphRange: g, withinSelectedGlyphRange: g, in: container) { box, _ in
-                    let inflated = box.insetBy(dx: -3, dy: -1.5).offsetBy(dx: origin.x, dy: origin.y)
+                    let h = min(box.height, textHeight + 2)
+                    let y = box.minY + max(0, (min(box.height, textHeight) - h) / 2)
+                    let inflated = NSRect(x: box.minX - 3.5, y: y, width: box.width + 7, height: h)
+                        .offsetBy(dx: origin.x, dy: origin.y)
                     codeColor.setFill()
                     NSBezierPath(cgPath: roundedPath(inflated, radius: 4, top: true, bottom: true)).fill()
                 }
@@ -682,18 +731,31 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
     private func drawCodeBlock(_ block: ClosedRange<Int>, lm: NSLayoutManager, width: CGFloat, origin: NSPoint, color: NSColor) {
         guard let storage else { return }
         let first = lines[block.lowerBound], last = lines[block.upperBound]
-        let top = usedRect(of: first, lm: lm, in: storage)
-        let bottom = usedRect(of: last, lm: lm, in: storage)
-        // 围栏行隐藏时,代码块的上下留白从它自己占的那点高度里出
-        let topY = first.style.kind == .codeFence && !first.revealed ? top.maxY + 5 : top.minY - 1
-        let bottomY: CGFloat
-        if last.style.kind == .codeFence {
-            bottomY = last.revealed ? bottom.maxY + 1 : bottom.minY - 2.5
+        let topRect = usedRect(of: first, lm: lm, in: storage)
+        let bottomRect = usedRect(of: last, lm: lm, in: storage)
+        // 翻转坐标(y 向下):minY 是顶边,maxY 是底边
+        let topY: CGFloat
+        if first.style.kind == .codeFence && !first.revealed, block.lowerBound < block.upperBound {
+            let firstCode = usedRect(of: lines[block.lowerBound + 1], lm: lm, in: storage)
+            topY = firstCode.minY - 8
         } else {
-            bottomY = bottom.minY - 5        // 还没闭合:到最后一行代码底部
+            topY = topRect.minY - 6
         }
-        let rect = NSRect(x: origin.x - 10, y: origin.y + bottomY, width: width + 20, height: topY - bottomY)
-        guard rect.height > 0 else { return }
+        let trailingGap = settings.lineSpacing
+        let bottomY: CGFloat
+        if last.style.kind == .codeFence && !last.revealed, block.upperBound > block.lowerBound {
+            let lastCodeIdx = block.upperBound - 1
+            let lastCode = usedRect(of: lines[lastCodeIdx], lm: lm, in: storage)
+            let codeBottom = lastCode.maxY - (lastCodeIdx < lines.count - 1 ? trailingGap : 0)
+            bottomY = codeBottom + 8
+        } else {
+            let rawBottom = bottomRect.maxY - (block.upperBound < lines.count - 1 ? trailingGap : 0)
+            bottomY = rawBottom + 6
+        }
+        let height = bottomY - topY
+        guard height > 0 else { return }
+        // 画在文字容器宽度内(代码块正文左右已缩进 14pt),避免被 drawBackground 裁剪掉圆角
+        let rect = NSRect(x: origin.x, y: origin.y + topY, width: width, height: height)
         color.setFill()
         let path = NSBezierPath(cgPath: roundedPath(rect, radius: 8, top: first.style.kind == .codeFence,
                                                     bottom: last.style.kind == .codeFence))
@@ -714,12 +776,12 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         if checked {
             theme.accent.setFill()
             shape.fill()
-            // 对勾:单位坐标下的三个点,y 向上
+            // 对勾:翻转坐标(y 向下)下的三个点
             let unit = { (ux: CGFloat, uy: CGFloat) in NSPoint(x: rect.minX + rect.width * ux, y: rect.minY + rect.height * uy) }
             let mark = NSBezierPath()
-            mark.move(to: unit(0.27, 0.52))
-            mark.line(to: unit(0.44, 0.33))
-            mark.line(to: unit(0.74, 0.67))
+            mark.move(to: unit(0.26, 0.52))
+            mark.line(to: unit(0.43, 0.69))
+            mark.line(to: unit(0.75, 0.34))
             mark.lineWidth = 1.9
             mark.lineCapStyle = .round
             mark.lineJoinStyle = .round
@@ -767,12 +829,18 @@ final class NoteTextView: NSTextView {
                                        options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attrs)
     }
 
-    // 勾选框可点(不动光标);⌘ 点击打开链接
+    // 勾选框可点(不动光标);⌘ 点击打开链接或按标签筛选
+    var onTagClick: ((String) -> Void)?
+
     override func mouseDown(with event: NSEvent) {
         if event.modifierFlags.contains(.command), let styler, let container = textContainer, let lm = layoutManager {
             let index = characterIndex(at: event, lm: lm, container: container)
             if let url = styler.link(at: index) {
                 NSWorkspace.shared.open(url)
+                return
+            }
+            if let tag = styler.tag(at: index) {
+                onTagClick?(tag)
                 return
             }
         }
@@ -845,6 +913,7 @@ final class NoteTextView: NSTextView {
             case ("i", false): toggleEmphasis("*"); return true
             case ("e", false): toggleEmphasis("`"); return true
             case ("x", true): toggleEmphasis("~~"); return true
+            case ("l", true): toggleChecklist(); return true
             default: break
             }
         }
@@ -879,6 +948,38 @@ final class NoteTextView: NSTextView {
         } else {
             insertText(mark + selected + mark, replacementRange: sel)
             setSelectedRange(NSRange(location: sel.location + m, length: sel.length))
+        }
+    }
+
+    /// ⇧⌘L:一键开关当前行的待办勾选框(纯文本 → - [ ] → - [x] → 纯文本,或在列表间切换)
+    func toggleChecklist() {
+        guard isEditable, let styler else { return }
+        let sel = selectedRange()
+        guard let i = styler.lineIndex(forCaret: sel.location) else {
+            insertText("- [ ] ", replacementRange: sel)
+            return
+        }
+        let line = styler.lines[i]
+        let style = line.style
+        switch style.kind {
+        case .checklist(checked: false):
+            if let box = style.checkbox {
+                let mark = NSRange(location: line.range.location + box.location + 1, length: 1)
+                insertText("x", replacementRange: mark)
+                setSelectedRange(sel)
+            }
+        case .checklist(checked: true):
+            if let prefixEnd = style.hangIndentAt {
+                let removeRange = NSRange(location: line.range.location + (style.leading as NSString).length,
+                                          length: prefixEnd - (style.leading as NSString).length)
+                insertText("", replacementRange: removeRange)
+                setSelectedRange(NSRange(location: max(line.range.location, sel.location - removeRange.length), length: 0))
+            }
+        default:
+            let insertAt = line.range.location + (style.leading as NSString).length
+            let prefix = "- [ ] "
+            insertText(prefix, replacementRange: NSRange(location: insertAt, length: 0))
+            setSelectedRange(NSRange(location: sel.location + (prefix as NSString).length, length: sel.length))
         }
     }
 
@@ -979,6 +1080,8 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
+        // 关闭自动安全区插值:避免 .hiddenTitleBar + .ignoresSafeArea(.top) 下首次聚焦把首行标题滚出视口
+        scroll.automaticallyAdjustsContentInsets = false
         scroll.contentInsets = NSEdgeInsets(top: 10, left: 0, bottom: 80, right: 0)
         textView = tv
         scrollView = scroll
@@ -1001,9 +1104,11 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
         applyThemeColors()
     }
 
-    func update(text: Binding<String>, isFocused: Binding<Bool>, isEnabled: Bool, placeholder: String) {
+    func update(text: Binding<String>, isFocused: Binding<Bool>, isEnabled: Bool, placeholder: String,
+                onTagClick: ((String) -> Void)? = nil) {
         textBinding = text
         focusBinding = isFocused
+        textView.onTagClick = onTagClick
         let value = text.wrappedValue
         if textView.string != value {
             // 外部赋值(恢复版本、吸收外部修改、切换笔记):整体替换,撤销栈清空
@@ -1013,6 +1118,10 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
             styler.restyleAll()
             replacingText = false
             textView.setSelectedRange(NSRange(location: caret, length: 0))
+            if caret == 0 {
+                scrollView.contentView.scroll(to: NSPoint(x: 0, y: -scrollView.contentInsets.top))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            }
             textView.undoManager?.removeAllActions()
         }
         textView.isEditable = isEnabled
@@ -1076,6 +1185,11 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
         return current.findNext(query, fromStart: fromStart)
     }
 
+    static func toggleChecklist() {
+        guard let current, current.textView.window?.firstResponder === current.textView else { return }
+        current.textView.toggleChecklist()
+    }
+
     /// 「加粗/斜体/删除线/行内代码」菜单命令:只在编辑器正被编辑时生效
     static func format(_ mark: String) {
         guard let current, current.textView.window?.firstResponder === current.textView else { return }
@@ -1115,10 +1229,11 @@ struct NoteEditor: NSViewRepresentable {
     let settings: EditorSettings
     var isEnabled = true
     var placeholder = ""
+    var onTagClick: ((String) -> Void)? = nil
 
     func makeCoordinator() -> NoteEditorController { NoteEditorController(settings: settings) }
     func makeNSView(context: Context) -> NSScrollView { context.coordinator.scrollView }
     func updateNSView(_ nsView: NSScrollView, context: Context) {
-        context.coordinator.update(text: $text, isFocused: $isFocused, isEnabled: isEnabled, placeholder: placeholder)
+        context.coordinator.update(text: $text, isFocused: $isFocused, isEnabled: isEnabled, placeholder: placeholder, onTagClick: onTagClick)
     }
 }

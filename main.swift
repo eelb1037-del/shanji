@@ -12,6 +12,7 @@ extension Notification.Name {
     static let shanjiFocusEditor = Notification.Name("shanji.focusEditor")
     static let shanjiOpenAppearance = Notification.Name("shanji.openAppearance")
     static let shanjiFindInEditor = Notification.Name("shanji.findInEditor")
+    static let shanjiToggleSidebar = Notification.Name("shanji.toggleSidebar")
 }
 
 @main
@@ -39,6 +40,12 @@ struct ShanjiApp: App {
                 Button("行内代码") { NoteEditorController.format("`") }.keyboardShortcut("e")
                 Divider()
                 Button("删除线") { NoteEditorController.format("~~") }.keyboardShortcut("x", modifiers: [.command, .shift])
+                Button("待办勾选框") { NoteEditorController.toggleChecklist() }.keyboardShortcut("l", modifiers: [.command, .shift])
+            }
+            CommandGroup(replacing: .sidebar) {
+                Button("专注模式（切换侧栏）") {
+                    NotificationCenter.default.post(name: .shanjiToggleSidebar, object: nil)
+                }.keyboardShortcut("\\", modifiers: .command)
             }
             CommandGroup(replacing: .appSettings) {
                 Button("外观与字体…") { NotificationCenter.default.post(name: .shanjiOpenAppearance, object: nil) }
@@ -326,9 +333,10 @@ struct ContentView: View {
     @StateObject private var store = NoteStore()
     @EnvironmentObject private var settings: EditorSettings
     @Environment(\.scenePhase) private var scenePhase
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView(store: store)
                 // ignoresSafeArea 必须加在各列内容上:加在 NavigationSplitView 外面会被吞掉,
                 // 内容会被隐藏标题栏的 ~36pt 安全区压下,红绿灯和「闪记」条之间留出空带
@@ -336,7 +344,10 @@ struct ContentView: View {
                 .toolbar(removing: .sidebarToggle)
                 .navigationSplitViewColumnWidth(min: 220, ideal: 264, max: 360)
         } detail: {
-            EditorView(store: store)
+            EditorView(store: store,
+                       draftState: store.draftState,
+                       isFocusMode: columnVisibility == .detailOnly,
+                       onToggleSidebar: toggleSidebar)
                 .ignoresSafeArea(edges: .top)
         }
         .frame(minWidth: 880, minHeight: 580)
@@ -345,6 +356,9 @@ struct ContentView: View {
         .onAppear {
             // 保存失败改用编辑区顶部的常驻横幅提醒(带「重试」「另存草稿」),不再弹挡住编辑器的模态框
             store.showsSaveFailureAlert = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .shanjiToggleSidebar)) { _ in
+            toggleSidebar()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -355,6 +369,12 @@ struct ContentView: View {
             }
         }
     }
+
+    private func toggleSidebar() {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+        }
+    }
 }
 
 // MARK: - 侧栏(搜索 / 标签 / 笔记列表)
@@ -363,6 +383,7 @@ struct SidebarView: View {
     @ObservedObject var store: NoteStore
     @EnvironmentObject private var settings: EditorSettings
     @FocusState private var searchFocused: Bool
+    @State private var notePendingDelete: Note?
     private var theme: EditorTheme { settings.theme }
 
     var body: some View {
@@ -454,8 +475,16 @@ struct SidebarView: View {
                             .buttonStyle(.plain)
                         }
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.leading, 12)
+                    .padding(.trailing, 20)
                 }
+                .mask(
+                    HStack(spacing: 0) {
+                        Color.black
+                        LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                            .frame(width: 20)
+                    }
+                )
                 .padding(.vertical, 8)
             }
 
@@ -494,6 +523,20 @@ struct SidebarView: View {
         }
         // 主题铺满整列(连标题条一起),不然顶部 38pt 还是系统材质,侧栏会分成两截颜色
         .background(Color(nsColor: theme.sidebar).ignoresSafeArea())
+        .confirmationDialog(
+            "删除「\(notePendingDelete?.title ?? "")」?",
+            isPresented: Binding(get: { notePendingDelete != nil }, set: { if !$0 { notePendingDelete = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("移到废纸篓", role: .destructive) {
+                if let target = notePendingDelete, store.select(target.id) {
+                    store.deleteSelected()
+                }
+                notePendingDelete = nil
+            }
+        } message: {
+            Text("可以在废纸篓里找回。")
+        }
     }
 
     private func rowMenu(_ note: Note, pinned: Bool) -> some View {
@@ -501,7 +544,7 @@ struct SidebarView: View {
             Button(pinned ? "取消置顶" : "置顶") { store.togglePin(note.id) }
             Divider()
             Button("移到废纸篓", role: .destructive) {
-                if store.select(note.id) { store.deleteSelected() }
+                notePendingDelete = note
             }
         }
     }
@@ -529,7 +572,7 @@ struct NoteRow: View {
                             .font(.system(size: 8, weight: .bold))
                             .foregroundColor(Color(nsColor: settings.theme.accent))
                     }
-                    Text(note.title)
+                    Text(displayTitle(note.title, hasTags: !note.tags.isEmpty))
                         .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
                 }
@@ -585,6 +628,9 @@ func relativeDate(_ date: Date) -> String {
 
 struct EditorView: View {
     @ObservedObject var store: NoteStore
+    @ObservedObject var draftState: DraftState
+    var isFocusMode: Bool = false
+    var onToggleSidebar: () -> Void = {}
     @EnvironmentObject private var settings: EditorSettings
     // 编辑器的焦点直接交给 AppKit 编辑器管(Binding),不走 SwiftUI 的 FocusState
     @State private var editorFocused = false
@@ -647,7 +693,7 @@ struct EditorView: View {
         } message: {
             Text("可以在废纸篓里找回。")
         }
-        .onChange(of: store.draft) { _, _ in store.scheduleSave() }
+        .onChange(of: draftState.text) { _, _ in store.scheduleSave() }
         .onChange(of: store.saveStatus) { _, status in
             // 正常流程的提示只在顶栏停留两秒多;「已打开」不打扰;出错的由横幅常驻
             switch statusTone(status) {
@@ -667,6 +713,11 @@ struct EditorView: View {
 
     private var topBar: some View {
         HStack(spacing: 8) {
+            ToolbarButton(toolTip: isFocusMode ? "显示侧栏 (⌘\\)" : "专注模式 (⌘\\)") { onToggleSidebar() } label: {
+                Image(systemName: "sidebar.left")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(isFocusMode ? Color(nsColor: theme.accent) : secondaryColor)
+            }
             if let tags = store.currentNote?.tags, !tags.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -692,7 +743,7 @@ struct EditorView: View {
             }
             Spacer(minLength: 0)
             if store.isCurrentNoteEditable {
-                Text("\(store.draft.count) 字")
+                Text("\(draftState.text.count) 字")
                     .font(.system(size: 11))
                     .monospacedDigit()
                     .foregroundStyle(secondaryColor)
@@ -721,7 +772,8 @@ struct EditorView: View {
                     .foregroundStyle(secondaryColor)
             }
         }
-        .padding(.horizontal, 18)
+        .padding(.leading, isFocusMode ? 84 : 14)
+        .padding(.trailing, 18)
         .padding(.top, 8)
         .frame(height: 46)
     }
@@ -780,11 +832,14 @@ struct EditorView: View {
         ZStack(alignment: .topLeading) {
             if store.currentNote != nil {
                 NoteEditor(
-                    text: $store.draft,
+                    text: $draftState.text,
                     isFocused: $editorFocused,
                     settings: settings,
                     isEnabled: store.isCurrentNoteEditable,
-                    placeholder: store.isCurrentNoteEditable ? "开始输入…\n第一行会作为标题,正文里写 #标签 可以归类" : ""
+                    placeholder: store.isCurrentNoteEditable ? "开始输入…\n第一行会作为标题,正文里写 #标签 可以归类" : "",
+                    onTagClick: { tag in
+                        store.tagFilter = store.tagFilter == tag ? nil : tag
+                    }
                 )
                 // 切换笔记时整个编辑器重建:撤销栈清空、回到顶部
                 .id(store.selectedId)
@@ -830,10 +885,26 @@ struct EditorView: View {
                 Button("查找下一个") {
                     _ = NoteEditorController.findNext(store.query)
                 }.keyboardShortcut("g", modifiers: .command)
+                Button("上一条笔记") { selectAdjacentNote(offset: -1) }
+                    .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+                Button("下一条笔记") { selectAdjacentNote(offset: 1) }
+                    .keyboardShortcut(.downArrow, modifiers: [.command, .option])
             }
             .opacity(0)
             .frame(width: 0, height: 0)
         }
+    }
+
+    private func selectAdjacentNote(offset: Int) {
+        let list = store.visibleNotes
+        guard !list.isEmpty else { return }
+        guard let current = store.selectedId, let idx = list.firstIndex(where: { $0.id == current }) else {
+            _ = store.select(list[0].id)
+            return
+        }
+        let next = idx + offset
+        guard list.indices.contains(next) else { return }
+        _ = store.select(list[next].id)
     }
 
     private func presentMoreMenu() {
@@ -871,6 +942,7 @@ struct EditorView: View {
 
     private var moreCommands: [(title: String, key: String, role: ButtonRole?, action: () -> Void)] {
         var commands: [(String, String, ButtonRole?, () -> Void)] = []
+        commands.append((isFocusMode ? "显示侧栏" : "专注模式", "\\", nil, { onToggleSidebar() }))
         commands.append(("外观与字体…", "", nil, { showAppearance = true }))
         if !store.notes.isEmpty {
             commands.append(("随机回顾", "r", nil, { store.reviewRandom() }))
@@ -971,22 +1043,33 @@ struct AppearanceSheet: View {
     }
 }
 
-// MARK: - 历史版本
+// MARK: - 历史版本(双栏预览)
 
 struct HistorySheet: View {
     @ObservedObject var store: NoteStore
     @Environment(\.dismiss) private var dismiss
     @State private var entries: [HistoryEntry] = []
+    @State private var selectedEntryId: String?
     @State private var pendingRestore: HistoryEntry?
     @State private var noteId: String?
     @State private var restoreError: String?
     @State private var showRestoreDialog = false
+    @State private var copiedFeedback = false
+
+    private var selectedEntry: HistoryEntry? {
+        entries.first { $0.id == selectedEntryId } ?? entries.first
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
                 Text("历史版本")
                     .font(.system(size: 14, weight: .semibold))
+                if !entries.isEmpty {
+                    Text("共 \(entries.count) 份")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("完成") { dismiss() }
             }
@@ -995,7 +1078,8 @@ struct HistorySheet: View {
                 Text(restoreError)
                     .font(.system(size: 12))
                     .foregroundStyle(.red)
-                    .padding(12)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 10)
             }
             Divider()
             if entries.isEmpty {
@@ -1005,33 +1089,76 @@ struct HistorySheet: View {
                     .foregroundColor(.secondary)
                 Spacer()
             } else {
-                List(entries, id: \.date) { e in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
+                HStack(spacing: 0) {
+                    List(entries, selection: $selectedEntryId) { e in
+                        VStack(alignment: .leading, spacing: 3) {
                             Text(formatFullDate(e.date))
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(.accentColor)
-                            Spacer()
-                            Button("恢复此版本") {
-                                pendingRestore = e
-                                showRestoreDialog = true
+                                .font(.system(size: 12, weight: .medium))
+                                .monospacedDigit()
+                            HStack(spacing: 6) {
+                                Text("\(e.content.count) 字")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                                Text(firstNonEmptyLine(e.content).isEmpty ? "(空)" : firstNonEmptyLine(e.content))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
-                            .font(.system(size: 11))
                         }
-                        Text(firstNonEmptyLine(e.content).isEmpty ? "(空)" : firstNonEmptyLine(e.content))
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
+                        .padding(.vertical, 3)
+                        .tag(e.id)
                     }
-                    .padding(.vertical, 2)
+                    .frame(width: 220)
+
+                    Divider()
+
+                    if let entry = selectedEntry {
+                        VStack(spacing: 0) {
+                            HStack(spacing: 10) {
+                                let delta = entry.content.count - store.draft.count
+                                let deltaText = delta == 0 ? "字数与当前一致" : (delta > 0 ? "比当前多 \(delta) 字" : "比当前少 \(-delta) 字")
+                                Text(deltaText)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button(copiedFeedback ? "已复制" : "复制内容") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(entry.content, forType: .string)
+                                    copiedFeedback = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedFeedback = false }
+                                }
+                                .font(.system(size: 11))
+                                Button("恢复此版本") {
+                                    pendingRestore = entry
+                                    showRestoreDialog = true
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .font(.system(size: 11))
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            Divider()
+                            ScrollView {
+                                Text(entry.content.isEmpty ? "(空白)" : entry.content)
+                                    .font(.system(size: 13))
+                                    .lineSpacing(5)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(16)
+                            }
+                        }
+                    }
                 }
             }
         }
-        .frame(width: 460, height: 460)
+        .frame(width: 680, height: 480)
         .onAppear {
             if let id = store.selectedId {
                 noteId = id
                 entries = store.historyEntries(id: id)
+                selectedEntryId = entries.first?.id
             }
         }
         .confirmationDialog(

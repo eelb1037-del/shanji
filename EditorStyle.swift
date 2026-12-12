@@ -47,12 +47,14 @@ struct InlineStyle: Equatable {
         case italic
         case strike
         case link(String)
+        case tag(String)
     }
 
     var kind: Kind
     var range: NSRange                  // 整个语法范围,含标记
+    var textRange: NSRange              // 去掉标记后的正文范围
     var dimMarks: [NSRange] = []        // 弱化显示的标记
-    var hiddenMarks: [NSRange] = []     // 隐藏的标记(链接地址)
+    var hiddenMarks: [NSRange] = []     // 默认隐藏的标记(光标移入该行内语法时才显示)
 }
 
 // MARK: - 解析
@@ -78,6 +80,11 @@ enum MarkdownParser {
     private static let strike = try! NSRegularExpression(pattern: #"(?<!~)(~~)(?=\S)[^\n]+?(?<=\S)\1(?!~)"#)
 
     private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+    private static let inlineTag = try! NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}_#&])#([\\p{L}\\p{N}_-]{1,32})")
+
+    private static func looksLikeHexColor(_ tag: String) -> Bool {
+        tag.range(of: "^[0-9a-fA-F]{3}([0-9a-fA-F]{3})?$", options: .regularExpression) != nil
+    }
 
     static func isFence(_ trimmed: String) -> Bool {
         trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~")
@@ -197,10 +204,10 @@ enum MarkdownParser {
         return style
     }
 
-    /// 解析一行里的行内样式;偏移相对行首。优先级:代码 > 链接 > 加粗/斜体/删除线,
+    /// 解析一行里的行内样式;偏移相对行首。优先级:代码 > 链接 > 标签 > 加粗/斜体/删除线,
     /// 与已有范围重叠的丢弃(不处理嵌套)
     static func inline(_ text: String) -> [InlineStyle] {
-        let needsEmphasis = text.contains { "*_`[~".contains($0) }
+        let needsEmphasis = text.contains { "*_`[~#".contains($0) }
         let needsLink = text.contains(".") || text.contains("://")
         guard needsEmphasis || needsLink else { return [] }
 
@@ -211,31 +218,42 @@ enum MarkdownParser {
         func free(_ r: NSRange) -> Bool { !taken.contains { NSIntersectionRange($0, r).length > 0 } }
 
         for m in codeSpan.matches(in: text, range: full) where free(m.range) {
-            result.append(InlineStyle(kind: .code, range: m.range,
-                                      dimMarks: [NSRange(location: m.range.location, length: 1),
-                                                 NSRange(location: NSMaxRange(m.range) - 1, length: 1)]))
+            let inner = NSRange(location: m.range.location + 1, length: max(0, m.range.length - 2))
+            result.append(InlineStyle(kind: .code, range: m.range, textRange: inner,
+                                      hiddenMarks: [NSRange(location: m.range.location, length: 1),
+                                                    NSRange(location: NSMaxRange(m.range) - 1, length: 1)]))
             taken.append(m.range)
         }
         for m in link.matches(in: text, range: full) where free(m.range) {
-            let textEnd = NSMaxRange(m.range(at: 1))
-            result.append(InlineStyle(kind: .link(s.substring(with: m.range(at: 2))), range: m.range,
-                                      dimMarks: [NSRange(location: m.range.location, length: 1)],
-                                      hiddenMarks: [NSRange(location: textEnd, length: NSMaxRange(m.range) - textEnd)]))
+            let textRange = m.range(at: 1)
+            let textEnd = NSMaxRange(textRange)
+            result.append(InlineStyle(kind: .link(s.substring(with: m.range(at: 2))), range: m.range, textRange: textRange,
+                                      hiddenMarks: [NSRange(location: m.range.location, length: 1),
+                                                    NSRange(location: textEnd, length: NSMaxRange(m.range) - textEnd)]))
             taken.append(m.range)
         }
         if let detector = linkDetector {
             for m in detector.matches(in: text, options: [], range: full) where free(m.range) {
                 guard let url = m.url else { continue }
-                result.append(InlineStyle(kind: .link(url.absoluteString), range: m.range))
+                result.append(InlineStyle(kind: .link(url.absoluteString), range: m.range, textRange: m.range))
+                taken.append(m.range)
+            }
+        }
+        if text.contains("#") {
+            for m in inlineTag.matches(in: text, range: full) where free(m.range) {
+                let tag = s.substring(with: m.range(at: 1))
+                if looksLikeHexColor(tag) { continue }
+                result.append(InlineStyle(kind: .tag(tag), range: m.range, textRange: m.range))
                 taken.append(m.range)
             }
         }
         for (regex, kind) in [(bold, InlineStyle.Kind.bold), (italic, .italic), (strike, .strike)] {
             for m in regex.matches(in: text, range: full) where free(m.range) {
                 let n = m.range(at: 1).length
-                result.append(InlineStyle(kind: kind, range: m.range,
-                                          dimMarks: [NSRange(location: m.range.location, length: n),
-                                                     NSRange(location: NSMaxRange(m.range) - n, length: n)]))
+                let inner = NSRange(location: m.range.location + n, length: max(0, m.range.length - 2 * n))
+                result.append(InlineStyle(kind: kind, range: m.range, textRange: inner,
+                                          hiddenMarks: [NSRange(location: m.range.location, length: n),
+                                                        NSRange(location: NSMaxRange(m.range) - n, length: n)]))
                 taken.append(m.range)
             }
         }

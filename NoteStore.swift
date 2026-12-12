@@ -49,14 +49,46 @@ func firstNonEmptyLine(_ text: String) -> String {
     return ""
 }
 
-/// 第二行非空文本(列表预览)
+/// 剥离单行里的 Markdown 语法标记(用于侧栏摘要,不改原文)
+func stripMarkdownForPreview(_ line: String) -> String {
+    var s = line.trimmingCharacters(in: .whitespaces)
+    if s.hasPrefix("```") || s.hasPrefix("~~~") { return "" }
+    // 清单前缀换成直观的方框
+    if let r = s.range(of: #"^[-*+][ \t]+\[[xX]\][ \t]+"#, options: .regularExpression) {
+        s.replaceSubrange(r, with: "☑ ")
+    } else if let r = s.range(of: #"^[-*+][ \t]+\[ \][ \t]+"#, options: .regularExpression) {
+        s.replaceSubrange(r, with: "☐ ")
+    } else if let r = s.range(of: #"^(?:#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+)"#, options: .regularExpression) {
+        s.removeSubrange(r)
+    }
+    // [文字](链接) → 文字
+    s = s.replacingOccurrences(of: #"\[([^\[\]]+)\]\([^()\s]+(?:\s+"[^"]*")?\)"#, with: "$1", options: .regularExpression)
+    // 行内代码 / 加粗 / 斜体 / 删除线标记
+    s = s.replacingOccurrences(of: #"`([^`]+)`"#, with: "$1", options: .regularExpression)
+    s = s.replacingOccurrences(of: #"(\*\*|__|~~)(?=\S)(.+?)(?<=\S)\1"#, with: "$2", options: .regularExpression)
+    s = s.replacingOccurrences(of: #"(?<![A-Za-z0-9_*])(\*|_)(?=\S)(.+?)(?<=\S)\1(?![A-Za-z0-9_*])"#, with: "$2", options: .regularExpression)
+    return s.trimmingCharacters(in: .whitespaces)
+}
+
+/// 侧栏标题去冗余:当列表下方已独立展示 #标签 时,去掉标题末尾附带的纯标签
+func displayTitle(_ title: String, hasTags: Bool) -> String {
+    guard hasTags else { return title }
+    let trimmed = title.replacingOccurrences(of: #"(?:\s+#[\p{L}\p{N}_-]{1,32})+\s*$"#, with: "", options: .regularExpression)
+        .trimmingCharacters(in: .whitespaces)
+    return trimmed.isEmpty ? title : trimmed
+}
+
+/// 第二行非空文本(列表预览,自动剥离 Markdown 语法)
 func previewLine(_ text: String) -> String {
     var found = 0
     for line in text.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline) {
         let t = line.trimmingCharacters(in: .whitespaces)
         if !t.isEmpty {
             found += 1
-            if found == 2 { return t }
+            if found >= 2 {
+                let cleaned = stripMarkdownForPreview(t)
+                if !cleaned.isEmpty { return cleaned }
+            }
         }
     }
     return ""
@@ -72,19 +104,30 @@ func slug(_ title: String) -> String {
     return cleaned.isEmpty ? "未命名" : String(cleaned.prefix(40))
 }
 
-// MARK: - 日期格式
+// MARK: - 日期格式(静态复用,避免高频实例化开销)
 
-func formatFullDate(_ d: Date) -> String {
+private let fullDateFormatterStore: DateFormatter = {
     let f = DateFormatter()
     f.dateFormat = "yyyy年M月d日 HH:mm:ss"
-    return f.string(from: d)
-}
+    return f
+}()
 
-func clockString(_ d: Date) -> String {
+private let clockFormatterStore: DateFormatter = {
     let f = DateFormatter()
     f.dateFormat = "HH:mm"
-    return f.string(from: d)
-}
+    return f
+}()
+
+private let stampFormatterStore: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.timeZone = TimeZone(identifier: "UTC")   // 文件名用 UTC,跨时区/夏令时序不变
+    f.dateFormat = "yyyy-MM-dd-HH-mm-ss-SSS"
+    return f
+}()
+
+func formatFullDate(_ d: Date) -> String { fullDateFormatterStore.string(from: d) }
+func clockString(_ d: Date) -> String { clockFormatterStore.string(from: d) }
 
 // MARK: - 数据模型
 
@@ -103,9 +146,16 @@ struct TagItem: Hashable {
     let count: Int
 }
 
-struct HistoryEntry {
+struct HistoryEntry: Identifiable, Hashable {
+    let id: String          // 快照文件名(不含 .md)
     let date: Date
     let content: String
+}
+
+/// 独立草稿状态:敲字时只通知编辑区和字数统计,避免侧栏列表在每次击键时整树重绘
+@MainActor
+final class DraftState: ObservableObject {
+    @Published var text = ""
 }
 
 // MARK: - 存储
@@ -115,11 +165,19 @@ struct HistoryEntry {
 final class NoteStore: ObservableObject {
     @Published var notes: [Note] = []
     @Published var selectedId: String?
-    @Published var draft = ""
-    @Published var query = ""
-    @Published var tagFilter: String?
+    @Published var query = "" { didSet { refreshDerivedState() } }
+    @Published var tagFilter: String? { didSet { refreshDerivedState() } }
     @Published var saveStatus = ""
     @Published private(set) var canSaveDraftCopy = false
+    @Published private(set) var visibleNotes: [Note] = []
+    @Published private(set) var allTags: [TagItem] = []
+
+    /// 编辑区草稿(独立 ObservableObject,避免击键级侧栏重绘;store.draft 保持完全兼容)
+    let draftState = DraftState()
+    var draft: String {
+        get { draftState.text }
+        set { draftState.text = newValue }
+    }
 
     let folder: URL
     let defaults: UserDefaults
@@ -129,7 +187,10 @@ final class NoteStore: ObservableObject {
     var showsSaveFailureAlert = true
     private let historyFolder: URL
     private var contentCache: [String: String] = [:]
+    private var fileMetaCache: [String: (Date, UInt64)] = [:]
     private var saveTask: Task<Void, Never>?
+    private var syncDebounceTask: Task<Void, Never>?
+    private var folderWatcher: DispatchSourceFileSystemObject?
     private var pinnedIds: Set<String> = []
     private var didAlertSaveFailure = false
 
@@ -161,6 +222,34 @@ final class NoteStore: ObservableObject {
         } else {
             select(notes.first?.id)
         }
+        startFolderWatcher()
+    }
+
+    deinit {
+        folderWatcher?.cancel()
+    }
+
+    /// 监听笔记目录文件系统变动(iCloud / Syncthing / 外部编辑器增删改实时生效)
+    private func startFolderWatcher() {
+        let fd = open(folder.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd, eventMask: [.write, .rename, .delete], queue: DispatchQueue.global(qos: .utility)
+        )
+        source.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.syncDebounceTask?.cancel()
+                self.syncDebounceTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    guard !Task.isCancelled else { return }
+                    self?.syncExternalEdits()
+                }
+            }
+        }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        folderWatcher = source
     }
 
     // MARK: 置顶(.pins.json 与笔记同目录,纯文本可迁出)
@@ -259,17 +348,26 @@ final class NoteStore: ObservableObject {
         let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
         var list: [Note] = []
         contentCache = [:]
+        fileMetaCache = [:]
         // 只看 .md:内部文件(.pins.json/.seeded)与 .history 目录天然不匹配;
         // 不再用「点开头」当隐藏判据,否则「.config 备忘.md」这类笔记会消失
         for url in files where url.pathExtension == "md" {
             let content = try? readNoteFile(url)
             let id = url.deletingPathExtension().lastPathComponent
             contentCache[id] = content
+            if let meta = fileMeta(url) { fileMetaCache[id] = meta }
             list.append(makeNote(id: id, url: url, content: content))
         }
         notes = list
         sortNotes()
         validateTagFilter()
+    }
+
+    private func fileMeta(_ url: URL) -> (Date, UInt64)? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let mtime = attrs[.modificationDate] as? Date else { return nil }
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        return (mtime, size)
     }
 
     private func readNoteFile(_ url: URL) throws -> String {
@@ -296,9 +394,17 @@ final class NoteStore: ObservableObject {
     var currentNote: Note? { notes.first { $0.id == selectedId } }
     var isCurrentNoteEditable: Bool { selectedId.flatMap { contentCache[$0] } != nil }
 
-    var visibleNotes: [Note] {
+    /// 缓存派生的可见列表与标签统计:仅在笔记列表/筛选/搜索/置顶变动时重算,敲字零开销
+    private func refreshDerivedState() {
+        var counts: [String: Int] = [:]
+        for n in notes { for t in n.tags { counts[t, default: 0] += 1 } }
+        let newTags = counts
+            .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+            .map { TagItem(tag: $0.key, count: $0.value) }
+        if newTags != allTags { allTags = newTags }
+
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        return notes.filter { n in
+        let filtered = notes.filter { n in
             if let t = tagFilter, !n.tags.contains(t) { return false }
             if !q.isEmpty {
                 let inTitle = n.title.lowercased().contains(q)
@@ -307,14 +413,7 @@ final class NoteStore: ObservableObject {
             }
             return true
         }
-    }
-
-    var allTags: [TagItem] {
-        var counts: [String: Int] = [:]
-        for n in notes { for t in n.tags { counts[t, default: 0] += 1 } }
-        return counts
-            .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
-            .map { TagItem(tag: $0.key, count: $0.value) }
+        if filtered != visibleNotes { visibleNotes = filtered }
     }
 
     // MARK: 选中 / 新建
@@ -349,6 +448,7 @@ final class NoteStore: ObservableObject {
     private func updateNote(id: String, url: URL, content: String?) {
         let note = makeNote(id: id, url: url, content: content)
         contentCache[id] = content
+        if let meta = fileMeta(url) { fileMetaCache[id] = meta }
         if let index = notes.firstIndex(where: { $0.id == id }) {
             notes[index] = note
         } else {
@@ -389,23 +489,28 @@ final class NoteStore: ObservableObject {
                 currentDeletedExternally = true
             }
             contentCache.removeValue(forKey: note.id)
+            fileMetaCache.removeValue(forKey: note.id)
             listChanged = true
             return true
         }
 
-        // 2) 吸收外部新增与非当前笔记的修改
+        // 2) 吸收外部新增与非当前笔记的修改(mtime 或文件大小变化均触发刷新)
         for (id, url) in diskURLs where id != currentId {
-            let diskMtime = (try? fm.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)
+            let meta = fileMeta(url)
             if let idx = notes.firstIndex(where: { $0.id == id }) {
-                if let diskMtime, diskMtime != notes[idx].updatedAt {
+                let prev = fileMetaCache[id]
+                let changed = meta.map { m in prev.map { $0.0 != m.0 || $0.1 != m.1 } ?? true } ?? false
+                if changed {
                     let content = try? readNoteFile(url)
                     contentCache[id] = content
+                    if let meta { fileMetaCache[id] = meta }
                     notes[idx] = makeNote(id: id, url: url, content: content)
                     listChanged = true
                 }
             } else {
                 let content = try? readNoteFile(url)
                 contentCache[id] = content
+                if let meta { fileMetaCache[id] = meta }
                 notes.append(makeNote(id: id, url: url, content: content))
                 listChanged = true
             }
@@ -585,6 +690,7 @@ final class NoteStore: ObservableObject {
             if pa != pb { return pa }
             return a.updatedAt > b.updatedAt
         }
+        refreshDerivedState()
     }
 
     /// 内容首次有标题时,把「未命名」文件改成标题名;之后文件名保持稳定
@@ -613,6 +719,8 @@ final class NoteStore: ObservableObject {
         }
         contentCache[target] = contentCache[id]
         contentCache.removeValue(forKey: id)
+        fileMetaCache[target] = fileMetaCache[id]
+        fileMetaCache.removeValue(forKey: id)
         notes[idx].id = target
         notes[idx].url = url
         // 置顶 id 跟随改名
@@ -696,7 +804,7 @@ final class NoteStore: ObservableObject {
             let d = Self.dateFromStamp(stem)
                 ?? (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
                 ?? Date()
-            return HistoryEntry(date: d, content: c)
+            return HistoryEntry(id: stem, date: d, content: c)
         }
     }
 
@@ -710,21 +818,8 @@ final class NoteStore: ObservableObject {
         return writeCurrentNote(entry.content, restoring: true)
     }
 
-    static func filenameStamp(_ d: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = TimeZone(identifier: "UTC")   // 文件名用 UTC,跨时区/夏令时序不变
-        f.dateFormat = "yyyy-MM-dd-HH-mm-ss-SSS"
-        return f.string(from: d)
-    }
-
-    static func dateFromStamp(_ name: String) -> Date? {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = TimeZone(identifier: "UTC")
-        f.dateFormat = "yyyy-MM-dd-HH-mm-ss-SSS"
-        return f.date(from: name)
-    }
+    static func filenameStamp(_ d: Date) -> String { stampFormatterStore.string(from: d) }
+    static func dateFromStamp(_ name: String) -> Date? { stampFormatterStore.date(from: name) }
 
     // MARK: 删除 / 欢迎笔记
 
@@ -749,8 +844,10 @@ final class NoteStore: ObservableObject {
             do { try trash(history) } catch { historyTrashed = false }
         }
         contentCache.removeValue(forKey: id)
+        fileMetaCache.removeValue(forKey: id)
         notes.remove(at: idx)
         if pinnedIds.remove(id) != nil { savePins() }
+        refreshDerivedState()
         openNote(notes.first?.id)
         validateTagFilter()
         if !historyTrashed { saveStatus = "正文已移到废纸篓 · 历史快照仍保留在原目录" }
