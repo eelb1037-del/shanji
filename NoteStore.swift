@@ -106,6 +106,52 @@ func slug(_ title: String) -> String {
     return cleaned.isEmpty ? "未命名" : String(cleaned.prefix(40))
 }
 
+// MARK: - 搜索匹配
+
+/// 搜索用的折叠:转小写并规范成 NFC。两边都过这一道之后,普通字符的字节序列相等就等价于按字符比较相等
+func folded(_ s: String) -> String {
+    s.lowercased().precomposedStringWithCanonicalMapping
+}
+
+/// 查询词是否只由「自成一字」的字符组成:西文、数字、通用标点、中日韩文字与全角符号。
+/// 这类查询词在 NFC 文本里按字节命中,与按字符比较的 contains 结论相同
+private func isSelfContainedNeedle(_ needle: String) -> Bool {
+    for scalar in needle.unicodeScalars {
+        switch scalar.value {
+        case 0x20...0x7E, 0x2000...0x200B, 0x200E...0x206F,   // 西文、通用标点(不含零宽连接符)
+             0x3000...0x30FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, // 中日韩符号、假名、汉字
+             0xAC00...0xD7AF, 0xF900...0xFAFF,                  // 谚文音节、兼容汉字
+             0xFF01...0xFFE6:                                   // 全角标点与字母
+            continue
+        default:
+            return false
+        }
+    }
+    return !needle.isEmpty
+}
+
+/// 在 NFC 的小写文本里找查询词(两边都经过 folded)。普通查询词直接比字节:Swift 的 contains 要逐个
+/// 字素簇走完整篇正文,几千篇笔记时每敲一键十几毫秒。其它查询词(带附加符号、表情等)退回 contains
+func search(_ text: String, contains needle: String) -> Bool {
+    guard !isSelfContainedNeedle(needle) else {
+        var text = text, needle = needle
+        return needle.withUTF8 { n in
+            text.withUTF8 { t in
+                guard let first = n.first, let base = t.baseAddress, n.count <= t.count else { return n.isEmpty }
+                var start = 0
+                let last = t.count - n.count
+                while start <= last {
+                    guard let hit = memchr(base + start, Int32(first), last + 1 - start) else { return false }
+                    if n.count == 1 || memcmp(hit, n.baseAddress!, n.count) == 0 { return true }
+                    start = UnsafeRawPointer(hit) - UnsafeRawPointer(base) + 1
+                }
+                return false
+            }
+        }
+    }
+    return text.contains(needle)
+}
+
 // MARK: - 日期格式(静态复用,避免高频实例化开销)
 
 private let fullDateFormatterStore: DateFormatter = {
@@ -165,7 +211,7 @@ final class DraftState: ObservableObject {
 /// 每条笔记一个 .md 文件;版本快照最多 20 份/条。
 @MainActor
 final class NoteStore: ObservableObject {
-    @Published var notes: [Note] = []
+    @Published var notes: [Note] = [] { didSet { notesRevision += 1 } }
     @Published var selectedId: String?
     @Published var query = "" { didSet { refreshDerivedState() } }
     @Published var tagFilter: String? { didSet { refreshDerivedState() } }
@@ -190,6 +236,15 @@ final class NoteStore: ObservableObject {
     private var historyFolder: URL { folder.appendingPathComponent(".history", isDirectory: true) }
     private var contentCache: [String: String] = [:]
     private var fileMetaCache: [String: (Date, UInt64)] = [:]
+    /// 各篇正文的小写副本。搜索每敲一键都要匹配全部正文:逐篇 lowercased() 一次之后复用,
+    /// 正文换了(缓存里已不是同一个值)才重算
+    private var lowercaseBodies: [String: (source: String, lower: String)] = [:]
+    private var lowercaseTitles: [String: (source: String, lower: String)] = [:]
+    /// 上一次筛选时的查询词、标签筛选和笔记列表版本:用来判断这一次能不能只在上次的结果里再筛
+    private var lastQuery = ""
+    private var lastTagFilter: String?
+    private var poolRevision = 0
+    private var notesRevision = 0
     private var saveTask: Task<Void, Never>?
     private var syncDebounceTask: Task<Void, Never>?
     private var folderWatcher: DispatchSourceFileSystemObject?
@@ -420,35 +475,87 @@ final class NoteStore: ObservableObject {
 
     func loadAll() {
         let fm = FileManager.default
-        let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])) ?? []
         var list: [Note] = []
         contentCache = [:]
         fileMetaCache = [:]
+        lowercaseBodies = [:]
+        lowercaseTitles = [:]
+        lastQuery = ""
+        list.reserveCapacity(files.count)
         // 只看 .md:内部文件(.pins.json/.seeded)与 .history 目录天然不匹配;
         // 不再用「点开头」当隐藏判据,否则「.config 备忘.md」这类笔记会消失
-        for url in files where url.pathExtension == "md" {
-            let content = try? readNoteFile(url)
+        let mdFiles = files.filter { $0.pathExtension == "md" }
+        readAsBatch(mdFiles) { coordinator, url in
+            let content = try? readNoteFile(url, coordinator: coordinator)
             let id = url.deletingPathExtension().lastPathComponent
             contentCache[id] = content
-            if let meta = fileMeta(url) { fileMetaCache[id] = meta }
-            list.append(makeNote(id: id, url: url, content: content))
+            let meta = fileMeta(url)
+            if let meta { fileMetaCache[id] = meta }
+            list.append(makeNote(id: id, url: url, content: content, mtime: meta?.0))
         }
         notes = list
         sortNotes()
         validateTagFilter()
+        prewarmSearchIndex()
     }
 
+    /// 成批读文件:先用 prepare 把整批登记上,再在里面逐个 coordinate。
+    /// 单独的 coordinate 每次都要和系统协调一次(实测每篇约 0.58 毫秒,1000 篇就是 0.6 秒,而且全在首帧之前),
+    /// 批量访问的协调语义不变,每篇降到 0.07 毫秒。prepare 失败时退回逐个 coordinate
+    private func readAsBatch(_ urls: [URL], _ body: (NSFileCoordinator, URL) -> Void) {
+        guard !urls.isEmpty else { return }
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var failure: NSError?
+        var ran = false
+        coordinator.prepare(forReadingItemsAt: urls, options: [.withoutChanges],
+                            writingItemsAt: [], options: [], error: &failure) { _ in
+            ran = true
+            for url in urls { body(coordinator, url) }
+        }
+        if !ran { for url in urls { body(coordinator, url) } }
+    }
+
+    /// 启动后在后台把各篇正文、标题的小写副本先算好。不算的话,第一次搜索的那一下按键要在主线程上
+    /// 把全部正文折叠一遍(3000 篇约 60 毫秒)。期间正文变了的笔记跳过,留给用时再算
+    private func prewarmSearchIndex() {
+        let bodies = contentCache
+        let titles = notes.map { (id: $0.id, title: $0.title) }
+        guard !bodies.isEmpty else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            let foldedBodies = bodies.mapValues(folded)
+            let foldedTitles = titles.map { (id: $0.id, source: $0.title, lower: folded($0.title)) }
+            guard let strongSelf = self else { return }
+            await MainActor.run {
+                for (id, lower) in foldedBodies where strongSelf.contentCache[id] == bodies[id] && strongSelf.lowercaseBodies[id] == nil {
+                    strongSelf.lowercaseBodies[id] = (bodies[id] ?? "", lower)
+                }
+                for item in foldedTitles where strongSelf.lowercaseTitles[item.id] == nil {
+                    strongSelf.lowercaseTitles[item.id] = (item.source, item.lower)
+                }
+            }
+        }
+    }
+
+    /// 修改时间与大小。列目录时预取过这两个值的 URL(loadAll / syncExternalEdits)直接命中
+    /// URL 上的缓存,不再逐个 stat;其它来源的 URL 现取
     private func fileMeta(_ url: URL) -> (Date, UInt64)? {
+        if let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+           let mtime = values.contentModificationDate {
+            return (mtime, UInt64(max(0, values.fileSize ?? 0)))
+        }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let mtime = attrs[.modificationDate] as? Date else { return nil }
         let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
         return (mtime, size)
     }
 
-    private func readNoteFile(_ url: URL) throws -> String {
+    /// coordinator:成批读的时候传 prepare 用的那一个。嵌套的 coordinate 必须用同一个实例才快
+    /// (换一个新实例就退回每篇一次完整协调,实测 0.6 毫秒)
+    private func readNoteFile(_ url: URL, coordinator: NSFileCoordinator? = nil) throws -> String {
         var coordError: NSError?
         var readResult: Result<String, Error>?
-        let coordinator = NSFileCoordinator(filePresenter: nil)
+        let coordinator = coordinator ?? NSFileCoordinator(filePresenter: nil)
         coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &coordError) { coordURL in
             readResult = Result {
                 let attributes = try FileManager.default.attributesOfItem(atPath: coordURL.path)
@@ -477,16 +584,17 @@ final class NoteStore: ObservableObject {
         if let coordError { throw coordError }
     }
 
-    private func makeNote(id: String, url: URL, content: String?) -> Note {
+    /// mtime 由调用方给(列目录时已经取到)就不再 stat 一次
+    private func makeNote(id: String, url: URL, content: String?, mtime: Date? = nil) -> Note {
         let text = content ?? ""
         let title = firstNonEmptyLine(text)
-        let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? Date()
+        let date = mtime ?? (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? Date()
         return Note(id: id,
                     url: url,
                     title: content == nil ? id : (title.isEmpty ? "新笔记" : title),
                     preview: previewLine(text),
                     tags: extractTags(from: text),
-                    updatedAt: mtime,
+                    updatedAt: date,
                     charCount: text.count)
     }
 
@@ -502,17 +610,50 @@ final class NoteStore: ObservableObject {
             .map { TagItem(tag: $0.key, count: $0.value) }
         if newTags != allTags { allTags = newTags }
 
-        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        let filtered = notes.filter { n in
+        let q = folded(query.trimmingCharacters(in: .whitespaces))
+        // 继续在上一个查询词后面敲字时(新词以上一个为前缀),只在上次的结果里再筛:
+        // 能匹配更长查询词的笔记一定也在上次的结果里。前提是笔记列表和标签筛选都没变
+        let narrow = !q.isEmpty && q != lastQuery && q.hasPrefix(lastQuery)
+            && tagFilter == lastTagFilter && poolRevision == notesRevision
+        let pool = narrow ? visibleNotes : notes
+        let filtered = pool.filter { n in
             if let t = tagFilter, !n.tags.contains(t) { return false }
             if !q.isEmpty {
-                let inTitle = n.title.lowercased().contains(q)
-                let inBody = (contentCache[n.id] ?? "").lowercased().contains(q)
+                let inTitle = search(lowercaseTitle(n.title, of: n.id), contains: q)
+                let inBody = search(lowercaseBody(of: n.id), contains: q)
                 if !inTitle && !inBody { return false }
             }
             return true
         }
         if filtered != visibleNotes { visibleNotes = filtered }
+        lastQuery = q
+        lastTagFilter = tagFilter
+        poolRevision = notesRevision
+        // 笔记被删后清掉它留下的小写副本(平时两者数量相等,这一步直接跳过)
+        if lowercaseBodies.count > contentCache.count {
+            lowercaseBodies = lowercaseBodies.filter { contentCache[$0.key] != nil }
+        }
+        if lowercaseTitles.count > notes.count {
+            let alive = Set(notes.map(\.id))
+            lowercaseTitles = lowercaseTitles.filter { alive.contains($0.key) }
+        }
+    }
+
+    /// 正文的小写副本(见 lowercaseBodies)。每敲一键都要匹配全部正文,逐篇 lowercased() 太贵。
+    /// 顺手规范成 NFC:之后 search 可以直接比字节
+    private func lowercaseBody(of id: String) -> String {
+        let source = contentCache[id] ?? ""
+        if let cached = lowercaseBodies[id], cached.source == source { return cached.lower }
+        let lower = folded(source)
+        lowercaseBodies[id] = (source, lower)
+        return lower
+    }
+
+    private func lowercaseTitle(_ title: String, of id: String) -> String {
+        if let cached = lowercaseTitles[id], cached.source == title { return cached.lower }
+        let lower = folded(title)
+        lowercaseTitles[id] = (title, lower)
+        return lower
     }
 
     // MARK: 选中 / 新建
@@ -545,9 +686,10 @@ final class NoteStore: ObservableObject {
     }
 
     private func updateNote(id: String, url: URL, content: String?) {
-        let note = makeNote(id: id, url: url, content: content)
+        let meta = fileMeta(url)
+        let note = makeNote(id: id, url: url, content: content, mtime: meta?.0)
         contentCache[id] = content
-        if let meta = fileMeta(url) { fileMetaCache[id] = meta }
+        if let meta { fileMetaCache[id] = meta }
         if let index = notes.firstIndex(where: { $0.id == id }) {
             notes[index] = note
         } else {
@@ -571,8 +713,10 @@ final class NoteStore: ObservableObject {
         let currentCached = currentId.flatMap { contentCache[$0] }
         let hasUnsavedDraft = currentId != nil && currentCached != nil && draft != currentCached
 
-        let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        // 列目录时一并预取修改时间和大小:后面 fileMeta 直接命中 URL 上的缓存,不必再逐个 stat
+        let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])) ?? []
         var diskURLs: [String: URL] = [:]
+        diskURLs.reserveCapacity(files.count)
         for url in files where url.pathExtension == "md" {
             diskURLs[url.deletingPathExtension().lastPathComponent] = url
         }
@@ -589,28 +733,33 @@ final class NoteStore: ObservableObject {
             }
             contentCache.removeValue(forKey: note.id)
             fileMetaCache.removeValue(forKey: note.id)
+            lowercaseBodies.removeValue(forKey: note.id)
             listChanged = true
             return true
         }
 
         // 2) 吸收外部新增与非当前笔记的修改(mtime 或文件大小变化均触发刷新)
+        //    先建一张 id → 下标 的表:逐个 notes.firstIndex 在几千篇时是平方级耗时
+        var index: [String: Int] = [:]
+        index.reserveCapacity(notes.count)
+        for (i, note) in notes.enumerated() { index[note.id] = i }
         for (id, url) in diskURLs where id != currentId {
             let meta = fileMeta(url)
-            if let idx = notes.firstIndex(where: { $0.id == id }) {
+            if let idx = index[id] {
                 let prev = fileMetaCache[id]
                 let changed = meta.map { m in prev.map { $0.0 != m.0 || $0.1 != m.1 } ?? true } ?? false
                 if changed {
                     let content = try? readNoteFile(url)
                     contentCache[id] = content
                     if let meta { fileMetaCache[id] = meta }
-                    notes[idx] = makeNote(id: id, url: url, content: content)
+                    notes[idx] = makeNote(id: id, url: url, content: content, mtime: meta?.0)
                     listChanged = true
                 }
             } else {
                 let content = try? readNoteFile(url)
                 contentCache[id] = content
                 if let meta { fileMetaCache[id] = meta }
-                notes.append(makeNote(id: id, url: url, content: content))
+                notes.append(makeNote(id: id, url: url, content: content, mtime: meta?.0))
                 listChanged = true
             }
         }

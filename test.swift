@@ -47,6 +47,19 @@ struct RunTests {
               "标签解析:十六进制色值排除")
         check(extractTags(from: "```\n#代码块里的标签\n```\n正文 #真标签") == ["真标签"],
               "标签解析:跳过围栏代码块")
+        // 搜索匹配走字节级快速路径,结论必须与按字符比较的 contains 完全一致(含 NFC/NFD、表情、谚文)
+        let searchPairs: [(String, String)] = [
+            ("第 3 条笔记:性能基线与测量方法 #工作", "性能"), ("第 3 条笔记:性能基线", "量方"), ("今天把性能基线建起来了", "zzzz"),
+            ("abc Def GHI", "def g"), ("abc Def GHI", "DEF G"), ("Café au lait", "café"), ("Cafe\u{301} au lait", "café"),
+            ("Cafe\u{301} au lait", "cafe"), ("e\u{301}x", "e"), ("naïve résumé", "NAÏVE"), ("Straße", "STRASSE"),
+            ("会议:10:30", ":10"), ("「引用」", "引用」"), ("中文,标点。", ",标点。"), ("🇨🇳 中国", "🇳"), ("🇨🇳 中国", "中国"),
+            ("👨‍👩‍👧 家庭", "👩"), ("한국어 텍스트", "국어"), ("abcd", ""), ("", "a"), ("xxx", "xxx"), ("ab", "abc"),
+            ("性能", "性能基"), ("写好 **加粗** 和 `代码`", "加粗** 和"), ("ﬁle", "file"), ("ǅungla", "ǆungla"),
+        ]
+        for (h, n) in searchPairs {
+            check(search(folded(h), contains: folded(n)) == folded(h).contains(folded(n)),
+                  "搜索匹配与 contains 一致:「\(n)」∈「\(h)」")
+        }
         check(firstNonEmptyLine("\n\n  会议纪要  \n正文") == "会议纪要",
               "标题取首行非空")
         check(firstNonEmptyLine("abc\r\ndef") == "abc",
