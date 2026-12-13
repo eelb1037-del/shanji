@@ -774,6 +774,28 @@ struct RunTests {
               "编辑器:光标进入行内加粗时只展开该处标记", { "" })
         check(c.styler.tag(at: tagPos) == "工作", "编辑器:正文标签可被 ⌘ 点击识别", { String(describing: c.styler.tag(at: tagPos)) })
 
+        // 标记被改掉之后,行内样式要跟着清干净(不能只看段首一个字上有哪些旧属性)
+        func has(_ key: NSAttributedString.Key, _ text: String) -> String {
+            (0..<(text as NSString).length).map { st.attribute(key, at: $0, effectiveRange: nil) == nil ? "." : "X" }.joined()
+        }
+        load("a ~~del~~ b", caret: 9)
+        tv.replaceCharacters(in: NSRange(location: 7, length: 2), with: "")
+        settle()
+        check(tv.string == "a ~~del b" && has(.strikethroughStyle, tv.string) == ".........", "编辑器:去掉闭合的 ~~ 之后删除线跟着消失", { has(.strikethroughStyle, tv.string) })
+        load("a #工作 b", caret: 3)
+        tv.insertText(" ", replacementRange: tv.selectedRange())
+        settle()
+        check(tv.string == "a # 工作 b" && has(.noteTag, tv.string) == "........", "编辑器:标签被拆开之后不再是标签", { has(.noteTag, tv.string) })
+        load("a `code` b", caret: 2)
+        tv.replaceCharacters(in: NSRange(location: 2, length: 1), with: "")
+        settle()
+        check(tv.string == "a code` b" && has(.noteCode, tv.string) == ".........", "编辑器:去掉起始反引号之后不再是行内代码", { has(.noteCode, tv.string) })
+        load("a [字](https://q.com) b", caret: 5)
+        tv.replaceCharacters(in: NSRange(location: 5, length: 15), with: "")
+        settle()
+        check(tv.string == "a [字] b" && has(.noteLink, tv.string) == "......." && c.styler.link(at: 3) == nil, "编辑器:链接语法残缺之后 ⌘ 点击不再当链接",
+              { has(.noteLink, tv.string) })
+
         // 已勾选待办柔和删除线 + ⇧⌘L 切换清单
         load("- [x] 已完成事项", caret: 8)
         let strikeVal = tv.textStorage!.attribute(.strikethroughStyle, at: 7, effectiveRange: nil) as? Int

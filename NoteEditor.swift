@@ -544,7 +544,10 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
             }
         }
         if same { return }
-        for key in managedKeys where existing[key] != nil { storage.removeAttribute(key, range: range) }
+        // 这一段自己不带的键(删除线、下划线、链接、代码、标签)整段清掉。只清段首一个字上有的键不够:
+        // 标记被改掉之后,合并成一段的文字中间会残留原来的样式——去掉闭合的 ~~ 之后「del」还带删除线,
+        // # 和标签之间插个空格之后「工作」还能被 ⌘ 点击当成标签,连整篇重排都清不掉
+        for key in managedKeys where attrs[key] == nil { storage.removeAttribute(key, range: range) }
         storage.addAttributes(attrs, range: range)
     }
 
