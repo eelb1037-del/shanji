@@ -20,6 +20,8 @@ extension NSAttributedString.Key {
 
 /// 隐藏标记用的字体:0.1pt。实测 6 个字符只占 0.2pt,且不影响行高
 private let hiddenFont = NSFont.systemFont(ofSize: 0.1)
+/// 隐藏标记用的透明色。Run 之间按对象身份比较颜色,所以固定用这一个对象
+private let hiddenColor = NSColor.clear
 /// 上样式时归本文件管的属性键;其余键(输入法组词标注等)不碰
 private let managedKeys: [NSAttributedString.Key] = [
     .font, .foregroundColor, .underlineStyle, .underlineColor, .strikethroughStyle, .paragraphStyle, .noteLink, .noteCode, .noteTag,
@@ -98,6 +100,23 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         var hasHidden = false
         var indent: CGFloat = 0         // 标记槽的起点(嵌套缩进)
         var slot: CGFloat = 0           // 标记槽宽;正文从 indent + slot 开始
+        var links: [LinkHit] = []       // 行内的裸链接(系统识别器的结果)
+        var linksPending = false        // 这一行很长:links 沿用旧行的,后台重新识别后补上或更正
+        fileprivate var written: [Segment] = [] // 上次写进文本存储的样式段(相对行首)
+        var text: String? = nil          // 这一行上次解析时的文字(只给够长的行留,见 textKeptAbove)
+    }
+
+    /// 超过这个长度(UTF-16 单元)的行留一份文字,用来算出改动到底动了哪几个字(见 exactEdit)。
+    /// 更短的行按保守范围重写也快,不值得多占内存
+    static let textKeptAbove = 150
+
+    /// 上次写进文本存储的一段样式。位置和样式都没变的段,存储里已经是它,不必再读出来逐键比较
+    fileprivate struct Segment: Equatable {
+        var range: NSRange
+        var run: Run
+        var para: NSParagraphStyle
+
+        static func == (a: Segment, b: Segment) -> Bool { a.range == b.range && a.run == b.run && a.para === b.para }
     }
 
     let settings: EditorSettings
@@ -116,6 +135,8 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
     private var restyling = false
     private var titleEnd = 0            // 标题行的末尾偏移
     private var lastSelection = NSRange(location: 0, length: 0)
+    /// 上一次 restyle / selectionChanged / finishLinkScan 实际往文本存储里写了几段(排查和测试用)
+    private(set) var writes = 0
     private(set) var styleKey = ""
     private var paletteKey = ""
     /// 当前外观下的具体颜色。文本属性里不能放随系统切换的动态颜色:
@@ -197,17 +218,19 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         // （2400 行实测 8 秒，包起来 0.45 秒）
         storage.beginEditing()
         defer { storage.endEditing() }
-        if styleKey != settings.styleKey {
+        let fontsChanged = styleKey != settings.styleKey
+        if fontsChanged {
             fontCache.removeAll()
             paraCache.removeAll()
             styleKey = settings.styleKey
         }
         let s = storage.string as NSString
         let ranges = MarkdownParser.lineRanges(in: s)
-        let old = lines
+        var old = lines
         lines = []
         lines.reserveCapacity(ranges.count)
         guard !ranges.isEmpty else { titleEnd = 0; return }
+        if fontsChanged { for k in old.indices { old[k].written = [] } }   // 字体变了:之前写的样式段作废
 
         let title = MarkdownParser.titleRange(in: s)
         var start = lineIndex(containing: edited.location, in: ranges)
@@ -220,9 +243,18 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         if start > 0 { lines.append(contentsOf: old.prefix(start)) }
 
         var inCode = start > 0 ? old[start - 1].inCodeAfter : false
+        // 这次改动之前、行首在同一位置上的那一行。改动所在的行,以及它后面跟着重排的行,按位置对回去;
+        // 对不上的(粘进来的新行、并起来的行)是 nil
+        func previousLine(_ i: Int) -> Line? {
+            let loc = ranges[i].location
+            if let j = index(atLocation: loc, in: old) { return old[j] }
+            if loc >= NSMaxRange(edited), let j = index(atLocation: loc - delta, in: old) { return old[j] }
+            return nil
+        }
         var i = start
         while i < ranges.count {
-            var line = makeLine(ranges[i], in: s, inCode: &inCode, isTitle: title?.location == ranges[i].location)
+            var line = makeLine(ranges[i], in: s, inCode: &inCode, isTitle: title?.location == ranges[i].location,
+                                previous: previousLine(i), edited: edited, delta: delta)
             if i > forcedEnd {
                 let oldLoc = ranges[i].location - delta
                 if let j = index(atLocation: oldLoc, in: old), old[j].style.kind == line.style.kind,
@@ -239,7 +271,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
             if i <= forcedEnd, let j = index(containing: edited.location, in: old), j < old.count {
                 line.revealed = old[j].revealed
             }
-            apply(line, in: s, storage: storage)
+            apply(&line, in: s, storage: storage)
             lines.append(line)
             i += 1
         }
@@ -251,10 +283,18 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
             if revealed != lines[k].revealed || inlineMask != lines[k].revealedInlines {
                 lines[k].revealed = revealed
                 lines[k].revealedInlines = inlineMask
-                apply(lines[k], in: s, storage: storage)
+                apply(&lines[k], in: s, storage: storage)
             }
         }
         titleEnd = title.map(NSMaxRange) ?? 0
+    }
+
+    /// 旧行里记的范围(相对行首)对应到改动之后:整个在改动之前的原样保留,整个在改动之后的平移 delta,
+    /// 压着改动的作废。editStart / editEnd 是被替换掉的旧范围(相对行首)
+    static func shifted(_ r: NSRange, editStart: Int, editEnd: Int, delta: Int) -> NSRange? {
+        if NSMaxRange(r) <= editStart { return r }
+        if r.location >= editEnd { return NSRange(location: r.location + delta, length: r.length) }
+        return nil
     }
 
     private func lineIndex(containing loc: Int, in ranges: [NSRange]) -> Int {
@@ -299,9 +339,45 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         return lo > 0 ? lo - 1 : nil
     }
 
-    private func makeLine(_ r: NSRange, in s: NSString, inCode: inout Bool, isTitle: Bool) -> Line {
+    /// 这一行里真正被替换掉的旧范围(相对行首)和这一行自己的长度变化。
+    /// NSTextStorage 报给代理的改动范围会一直伸到段落末尾:在行中间打一个字,报来的是「从光标到行尾都变了」,
+    /// 照它算,后面的样式段和裸链接全得作废重写、重新识别。把旧行的文字(见 Line.text)和现在的逐字对一下
+    /// (共同的前缀、共同的后缀),就知道其实只动了一个字。对不上(旧行没留文字)返回 nil,按报来的范围保守处理
+    private func exactEdit(previous: Line, newRange r: NSRange, in s: NSString, reported: NSRange) -> (start: Int, end: Int, delta: Int)? {
+        guard let oldLine = previous.text else { return nil }
+        let old = oldLine as NSString
+        var a = [UInt16](repeating: 0, count: old.length)
+        var b = [UInt16](repeating: 0, count: r.length)
+        old.getCharacters(&a)
+        s.getCharacters(&b, range: r)
+        // 改动范围只往后伸,起点是真的:起点之前两段必须逐字相同,否则不认
+        let start = reported.location - r.location
+        let prefixSame = start > 0 && a.withUnsafeBytes { pa in b.withUnsafeBytes { pb in memcmp(pa.baseAddress, pb.baseAddress, start * 2) == 0 } }
+        guard start >= 0, start <= min(a.count, b.count), start == 0 || prefixSame else { return nil }
+        var common = 0
+        while common < a.count - start, common < b.count - start, a[a.count - 1 - common] == b[b.count - 1 - common] { common += 1 }
+        return (start, a.count - common, b.count - a.count)
+    }
+
+    private func makeLine(_ r: NSRange, in s: NSString, inCode: inout Bool, isTitle: Bool,
+                          previous: Line?, edited: NSRange, delta: Int) -> Line {
         var line = Line(range: r)
         let text = s.substring(with: r)
+        line.text = r.length > Self.textKeptAbove ? text : nil
+        // 被这次改动替换掉的旧范围(相对行首);上一行记的样式段和裸链接按它对到改动之后
+        let editStart: Int, editEnd: Int, editDelta: Int
+        if let previous, let e = exactEdit(previous: previous, newRange: r, in: s, reported: edited) {
+            (editStart, editEnd, editDelta) = (e.start, e.end, e.delta)
+        } else {
+            editStart = max(0, edited.location - r.location)
+            editEnd = NSMaxRange(edited) - r.location
+            editDelta = delta
+        }
+        if let previous {
+            line.written = previous.written.compactMap { seg in
+                Self.shifted(seg.range, editStart: editStart, editEnd: editEnd, delta: editDelta).map { Segment(range: $0, run: seg.run, para: seg.para) }
+            }
+        }
         let wasInCode = inCode
         var style = MarkdownParser.line(text, isTitle: isTitle)
         style.range = NSRange(location: 0, length: r.length)
@@ -317,9 +393,8 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         line.inCodeAfter = inCode
         line.hasHidden = !style.hiddenMarks.isEmpty
         if !wasInCode, style.kind != .codeFence {
-            line.inlines = MarkdownParser.inline(text)
-            line.revealedInlines = Array(repeating: false, count: line.inlines.count)
-            for inl in line.inlines where !inl.hiddenMarks.isEmpty { line.hasHidden = true }
+            (line.links, line.linksPending) = resolveLinks(for: text, at: r, previous: previous, editStart: editStart, editEnd: editEnd, delta: editDelta)
+            setInlines(&line, text: text)
         }
         switch style.kind {
         case .bullet, .checklist, .numbered:
@@ -338,6 +413,81 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
             break
         }
         return line
+    }
+
+    /// 解析行内样式,并记下这一行有哪些标记要跟着光标显隐
+    private func setInlines(_ line: inout Line, text: String) {
+        line.inlines = MarkdownParser.inline(text, detected: line.links)
+        line.revealedInlines = Array(repeating: false, count: line.inlines.count)
+        for inl in line.inlines where !inl.hiddenMarks.isEmpty { line.hasHidden = true }
+    }
+
+    /// 行内的裸链接。一般的行当场识别。很长的行(识别器对它很慢,一行 6000 字要 30 毫秒)击键时不动识别器:
+    /// 先沿用旧行里离改动较远的链接,等手停下来由 scanPendingLinks() 在后台把整行重新识别一遍,回来再补上或更正。
+    /// 紧贴改动的链接可能被改动拉长或截短,先不显示
+    private func resolveLinks(for text: String, at range: NSRange, previous: Line?, editStart: Int, editEnd: Int, delta: Int) -> (hits: [LinkHit], pending: Bool) {
+        guard text.contains(".") || text.contains("://") else { return ([], false) }
+        guard (text as NSString).length > Self.linkSyncLimit, let previous, previous.range.location == range.location,
+              editStart > 0 || editEnd < previous.range.length else {   // 旧行至少留下一部分才是「接着改」,整行换掉的老实识别
+            return (MarkdownParser.detectLinks(in: text), false)
+        }
+        scheduleLinkScan()
+        return (previous.links.compactMap { hit in
+            if NSMaxRange(hit.range) < editStart { return hit }
+            guard hit.range.location > editEnd else { return nil }
+            return LinkHit(range: NSRange(location: hit.range.location + delta, length: hit.range.length), url: hit.url)
+        }, true)
+    }
+
+    // MARK: 长行里的裸链接
+
+    /// 超过这个长度(UTF-16 单元)的行,裸链接的识别放到后台去(见 resolveLinks)
+    static let linkSyncLimit = 2000
+    private let linkQueue = DispatchQueue(label: "shanji.link-scan", qos: .utility)
+    private var linkScanScheduled = false
+
+    /// 手停下来一小会儿再扫描:连着打字时不白跑
+    private func scheduleLinkScan() {
+        guard !linkScanScheduled else { return }
+        linkScanScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self else { return }
+            self.linkScanScheduled = false
+            self.scanPendingLinks()
+        }
+    }
+
+    /// 把等着核对的行整行交给系统识别器(后台线程),结果回到主线程后补上样式。
+    /// 核对期间又被改过的行不算数,那一次改动已经重新排了一次扫描
+    func scanPendingLinks() {
+        guard let storage else { return }
+        let s = storage.string as NSString
+        let texts = lines.indices.filter { lines[$0].linksPending }.map { s.substring(with: lines[$0].range) }
+        guard !texts.isEmpty else { return }
+        linkQueue.async { [weak self] in
+            let found = texts.map { MarkdownParser.detectLinks(in: $0) }
+            guard let self else { return }
+            DispatchQueue.main.async { self.finishLinkScan(texts, found) }
+        }
+    }
+
+    private func finishLinkScan(_ texts: [String], _ found: [[LinkHit]]) {
+        guard let storage, restyling == false else { return }
+        let s = storage.string as NSString
+        let sel = currentSelection?() ?? lastSelection
+        restyling = true
+        defer { restyling = false }
+        storage.beginEditing()
+        defer { storage.endEditing() }
+        for (text, links) in zip(texts, found) {
+            guard let k = lines.firstIndex(where: { $0.linksPending && s.substring(with: $0.range) == text }) else { continue }
+            lines[k].linksPending = false
+            lines[k].links = links
+            setInlines(&lines[k], text: text)
+            lines[k].revealed = isRevealed(lines[k], sel)
+            lines[k].revealedInlines = inlineRevealMask(lines[k], sel)
+            apply(&lines[k], in: s, storage: storage)
+        }
     }
 
     /// 某个字体的苹方搭档:同字号,中粗及以上的字重配苹方 Semibold,斜体用字体矩阵做 11° 倾斜(苹方没有斜体)
@@ -367,7 +517,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
     }
 
     /// 一段文字的外观(合并成文本属性之前的样子)
-    private struct Run: Equatable {
+    fileprivate struct Run: Equatable {
         var font: NSFont
         var color: NSColor
         var underline = false
@@ -375,9 +525,16 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         var code = false
         var link: String? = nil
         var tag: String? = nil
+
+        /// 同一种样式的字体、颜色都取自同一个缓存对象,比对象身份就够了。
+        /// 合并相邻的同样式字符时一行要比较几千次,逐个走 isEqual 不划算
+        static func == (a: Run, b: Run) -> Bool {
+            a.font === b.font && a.color === b.color && a.underline == b.underline && a.strike == b.strike
+                && a.code == b.code && a.link == b.link && a.tag == b.tag
+        }
     }
 
-    private func apply(_ line: Line, in s: NSString, storage: NSTextStorage) {
+    private func apply(_ line: inout Line, in s: NSString, storage: NSTextStorage) {
         let n = line.range.length
         guard n > 0 else { return }
         let theme = colors
@@ -454,7 +611,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
                             runs[i].color = theme.dim
                         } else {
                             runs[i].font = hiddenFont
-                            runs[i].color = .clear
+                            runs[i].color = hiddenColor
                             runs[i].underline = false
                             runs[i].code = false
                         }
@@ -476,7 +633,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
                     runs[i].color = theme.dim
                 } else {
                     runs[i].font = hiddenFont
-                    runs[i].color = .clear
+                    runs[i].color = hiddenColor
                     runs[i].underline = false
                     runs[i].code = false
                 }
@@ -485,24 +642,50 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
 
         // 中日文字符显式换成苹方(字重配对)。交给 TextKit 自动回退的话:字重会丢(中文加粗看不出来),
         // 而且实测某些状态下回退出来的汉字宽度是 0,深浅色下表现还不一致,不可靠
-        let units = Array(s.substring(with: line.range).utf16)
+        var units = [UInt16](repeating: 0, count: n)
+        s.getCharacters(&units, range: line.range)
+        // 同一种字体在一行里会出现成百上千次：苹方搭档按字体对象在这一行里记一下，
+        // 不必每个字都去拼缓存键、再问一遍 NSFontManager（原先一个 6000 字的段落，光这一步每键就要 5 毫秒左右）
+        var partners: [ObjectIdentifier: NSFont] = [:]
+        var native = Set<ObjectIdentifier>() // 本身就是苹方/宋体，不用换
+        func partner(_ font: NSFont) -> NSFont? {
+            let key = ObjectIdentifier(font)
+            if let f = partners[key] { return f }
+            if native.contains(key) { return nil }
+            guard let f = cjkFont(for: font) else { native.insert(key); return nil }
+            partners[key] = f
+            return f
+        }
         var i = 0
         while i < n {
             let width = cjkUnits(units, at: i)
-            if width > 0, runs[i].font.pointSize > 5, let f = cjkFont(for: runs[i].font) {
+            if width > 0, runs[i].font.pointSize > 5, let f = partner(runs[i].font) {
                 for k in 0..<width where i + k < n { runs[i + k].font = f }
             }
             i += max(width, 1)
         }
 
         let para = paragraphStyle(before: before, after: after, indent: indent, tailIndent: tailIndent, minHeight: minHeight)
+        // 和上次写进去的样式段逐段对:位置、样式都没变的那一段,存储里的属性就是它,跳过。
+        // 不然每敲一个键都要把整行几千段各读一遍属性再逐键比较(6000 字、125 个链接的一行,每键 5 毫秒)
+        let previous = line.written
+        var written: [Segment] = []
+        var k = 0
         i = 0
         while i < n {
             var j = i + 1
             while j < n, runs[j] == runs[i] { j += 1 }
-            write(NSRange(location: line.range.location + i, length: j - i), runs[i], para, into: storage)
+            let segment = Segment(range: NSRange(location: i, length: j - i), run: runs[i], para: para)
+            while k < previous.count, previous[k].range.location < i { k += 1 }
+            if k < previous.count, previous[k] == segment {
+                k += 1
+            } else {
+                write(NSRange(location: line.range.location + i, length: j - i), runs[i], para, into: storage)
+            }
+            written.append(segment)
             i = j
         }
+        line.written = written
     }
 
     private func paragraphStyle(before: CGFloat, after: CGFloat, indent: CGFloat, tailIndent: CGFloat, minHeight: CGFloat) -> NSParagraphStyle {
@@ -523,6 +706,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
 
     /// 与现有属性逐键比较,没变就不写(免得每次击键都让整行重新布局)
     private func write(_ range: NSRange, _ run: Run, _ para: NSParagraphStyle, into storage: NSTextStorage) {
+        writes += 1
         var attrs: [NSAttributedString.Key: Any] = [.font: run.font, .foregroundColor: run.color, .paragraphStyle: para]
         if run.underline {
             attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
@@ -570,7 +754,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
             if revealed != lines[i].revealed || inlineMask != lines[i].revealedInlines {
                 lines[i].revealed = revealed
                 lines[i].revealedInlines = inlineMask
-                apply(lines[i], in: s, storage: storage)
+                apply(&lines[i], in: s, storage: storage)
             }
         }
     }

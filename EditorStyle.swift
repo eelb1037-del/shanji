@@ -41,6 +41,16 @@ struct LineStyle: Equatable {
 
 // MARK: - 行内
 
+/// 系统链接识别器在一行里找到的一处裸链接(网址、邮箱);偏移相对行首
+struct LinkHit: Equatable {
+    var range: NSRange
+    var url: String
+}
+
+/// 从 NSString 转来的字符串拷成 Swift 自己的字符串。不拷的话,每次比较都要绕回 NSString 再做一遍
+/// Unicode 规范化检查;上样式时合并相邻的同样式字符,一行里要比较几千次
+private func ownString(_ s: String) -> String { String(decoding: s.utf8, as: UTF8.self) }
+
 struct InlineStyle: Equatable {
     enum Kind: Equatable {
         case code
@@ -211,9 +221,20 @@ enum MarkdownParser {
         return style
     }
 
+    /// 系统链接识别器(网址、邮箱)在一行里找到的裸链接,偏移相对行首。
+    /// 识别器要先把整行做一遍分词,一行里链接一多就很慢(6000 字、125 个链接的一行要 30 毫秒)
+    static func detectLinks(in text: String) -> [LinkHit] {
+        guard text.contains(".") || text.contains("://"), let detector = linkDetector else { return [] }
+        let full = NSRange(location: 0, length: (text as NSString).length)
+        return detector.matches(in: text, options: [], range: full).compactMap { m in
+            m.url.map { LinkHit(range: m.range, url: ownString($0.absoluteString)) }
+        }
+    }
+
     /// 解析一行里的行内样式;偏移相对行首。优先级:代码 > 链接 > 标签 > 加粗/斜体/删除线,
-    /// 与已有范围重叠的丢弃(不处理嵌套)
-    static func inline(_ text: String) -> [InlineStyle] {
+    /// 与已有范围重叠的丢弃(不处理嵌套)。
+    /// detected 是 detectLinks(in:) 的结果;调用方手里已有(或暂时沿用的是旧的)就不必再识别一遍
+    static func inline(_ text: String, detected: [LinkHit]? = nil) -> [InlineStyle] {
         let needsEmphasis = text.contains { "*_`[~#".contains($0) }
         let needsLink = text.contains(".") || text.contains("://")
         guard needsEmphasis || needsLink else { return [] }
@@ -234,21 +255,18 @@ enum MarkdownParser {
         for m in link.matches(in: text, range: full) where free(m.range) {
             let textRange = m.range(at: 1)
             let textEnd = NSMaxRange(textRange)
-            result.append(InlineStyle(kind: .link(s.substring(with: m.range(at: 2))), range: m.range, textRange: textRange,
+            result.append(InlineStyle(kind: .link(ownString(s.substring(with: m.range(at: 2)))), range: m.range, textRange: textRange,
                                       hiddenMarks: [NSRange(location: m.range.location, length: 1),
                                                     NSRange(location: textEnd, length: NSMaxRange(m.range) - textEnd)]))
             taken.append(m.range)
         }
-        if let detector = linkDetector {
-            for m in detector.matches(in: text, options: [], range: full) where free(m.range) {
-                guard let url = m.url else { continue }
-                result.append(InlineStyle(kind: .link(url.absoluteString), range: m.range, textRange: m.range))
-                taken.append(m.range)
-            }
+        for hit in detected ?? detectLinks(in: text) where free(hit.range) {
+            result.append(InlineStyle(kind: .link(hit.url), range: hit.range, textRange: hit.range))
+            taken.append(hit.range)
         }
         if text.contains("#") {
             for m in inlineTag.matches(in: text, range: full) where free(m.range) {
-                let tag = s.substring(with: m.range(at: 1))
+                let tag = ownString(s.substring(with: m.range(at: 1)))
                 if looksLikeHexColor(tag) { continue }
                 result.append(InlineStyle(kind: .tag(tag), range: m.range, textRange: m.range))
                 taken.append(m.range)

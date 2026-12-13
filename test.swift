@@ -407,9 +407,13 @@ struct RunTests {
               && eq(li[0].hiddenMarks[0], 0, 1) && eq(li[0].hiddenMarks[1], 3, 20), "行内:Markdown 链接收起左右标记与地址")
         // 系统的链接识别器给 www. 开头的地址补的协议和结尾斜杠因 macOS 版本而异,
         // 只校验识别出了两处、地址主体是对的
-        let bare = kinds("看 https://example.com/a 和 www.apple.com")
+        let bareText = "看 https://example.com/a 和 www.apple.com"
+        let bare = kinds(bareText)
         check(bare.count == 2 && bare[0].contains("://example.com/a") && bare[1].contains("://www.apple.com"),
               "行内:裸链接自动识别")
+        check(MarkdownParser.inline(bareText, detected: MarkdownParser.detectLinks(in: bareText)) == MarkdownParser.inline(bareText),
+              "行内:现成的裸链接识别结果可以直接交给解析,和当场识别一样")
+        check(MarkdownParser.inline("看 https://example.com/a", detected: []).isEmpty, "行内:裸链接结果由调用方给,给了空就不自己识别")
         check(kinds("`**a**`") == ["code"], "行内:代码里的星号不当加粗")
         check(kinds("a*b*c 2*3*4") == [], "行内:夹在文字/数字间的星号不当斜体")
         let zhBold = MarkdownParser.inline("这是**重点**内容")
@@ -812,6 +816,142 @@ struct RunTests {
 
         // 关闭自动安全区插值,避免首行标题被滚出视口
         check(!c.scrollView.automaticallyAdjustsContentInsets, "编辑器:关闭滚动视图自动安全区插值", { "" })
+
+        // 长段落打字:样式按段跳过没变的部分、很长的行里裸链接放到后台识别。
+        // 守两条:各种改动之后,文本上的属性和「整篇从头重排」逐字符一样;长行最终拿到的链接和当场识别一样
+        let managed: [NSAttributedString.Key] = [.font, .foregroundColor, .underlineStyle, .underlineColor, .strikethroughStyle,
+                                                 .paragraphStyle, .noteLink, .noteCode, .noteTag]
+        func sameAsFresh(_ name: String) {
+            settle()   // 光标显隐的更新延后到本轮事件之后,等它落地再比
+            let n = st.length
+            // 0.1 号的隐藏字体,TextKit 会按字符合不适合回退成别的字体,字体名不要求一致
+            func sameFont(_ x: Any, _ y: Any?) -> Bool {
+                guard let a = x as? NSFont, let b = y as? NSFont else { return (x as AnyObject).isEqual(y) }
+                if a.pointSize < 1 && b.pointSize < 1 { return true }
+                return a.isEqual(b)
+            }
+            let before = (0..<n).map { i -> [NSAttributedString.Key: Any] in
+                var d: [NSAttributedString.Key: Any] = [:]
+                for k in managed where st.attribute(k, at: i, effectiveRange: nil) != nil { d[k] = st.attribute(k, at: i, effectiveRange: nil)! }
+                return d
+            }
+            c.styler.restyleAll()
+            var diff = -1
+            if st.length == n {
+                outer: for i in 0..<n {
+                    for k in managed {
+                        switch (before[i][k], st.attribute(k, at: i, effectiveRange: nil)) {
+                        case (nil, nil): continue
+                        case (let x?, let y?): if k == .font ? !sameFont(x, y) : !(x as AnyObject).isEqual(y) { diff = i }
+                        default: diff = i
+                        }
+                        if diff >= 0 { break outer }
+                        _ = k
+                    }
+                }
+            }
+            check(diff < 0, name, { "第 \(diff) 个字符的属性与整篇重排不一致" })
+        }
+        func waitLinkScan() {
+            for _ in 0..<400 where c.styler.lines.contains(where: { $0.linksPending }) {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+            }
+        }
+        let longPara = String(repeating: "中文段落里夹着 **加粗** 和 `代码` 以及 [链接](https://example.com)，", count: 12)
+        doc = "标题\n" + longPara + "\n- [ ] 待办 **粗** `码` #标签\n> 引用 https://example.com/x 尾\n```js\nx < 1\n```\n"
+        load(doc)
+        sameAsFresh("编辑器:打开后的属性与整篇重排一致")
+        let paraStart = 3, paraEnd = paraStart + (longPara as NSString).length
+        // 段尾打一个字:只重写变了的最后一两段,不是整段
+        tv.setSelectedRange(NSRange(location: paraEnd, length: 0))
+        let writesBefore = c.styler.writes
+        tv.insertText("性", replacementRange: tv.selectedRange())
+        check(c.styler.writes - writesBefore <= 3, "编辑器:长段落里打一个字只重写末尾的样式段", { "写了 \(c.styler.writes - writesBefore) 段" })
+        sameAsFresh("编辑器:段尾打字后属性与整篇重排一致")
+        // 加粗中间插字
+        let boldAt = paraStart + (longPara as NSString).range(of: "加粗").location + 1
+        tv.setSelectedRange(NSRange(location: boldAt, length: 0))
+        tv.insertText("真", replacementRange: tv.selectedRange())
+        sameAsFresh("编辑器:加粗中间插字后属性与整篇重排一致")
+        // 删掉跨样式的几个字符
+        tv.replaceCharacters(in: NSRange(location: paraStart + 9, length: 6), with: "")
+        sameAsFresh("编辑器:跨样式删除后属性与整篇重排一致")
+        // 段落中间回车拆成两行,再删掉换行并回去
+        tv.replaceCharacters(in: NSRange(location: paraStart + 40, length: 0), with: "\n")
+        sameAsFresh("编辑器:拆行后属性与整篇重排一致")
+        tv.replaceCharacters(in: NSRange(location: paraStart + 40, length: 1), with: "")
+        sameAsFresh("编辑器:并行后属性与整篇重排一致")
+        // 像粘贴一样换掉一段带各种标记的文字
+        tv.replaceCharacters(in: NSRange(location: paraStart + 30, length: 50), with: "新 **内容** `码` [址](https://b.com/p) #新标签 ~~删~~")
+        sameAsFresh("编辑器:整段替换后属性与整篇重排一致")
+        // 撤销
+        tv.undoManager?.undo()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        sameAsFresh("编辑器:撤销后属性与整篇重排一致")
+        // 光标进出行内标记、清单前缀
+        let marks = ns(tv.string).range(of: "**真加粗**")
+        tv.setSelectedRange(NSRange(location: marks.location, length: 0))
+        settle()
+        sameAsFresh("编辑器:光标进入加粗标记后属性与整篇重排一致")
+        tv.setSelectedRange(NSRange(location: 0, length: 0))
+        settle()
+        sameAsFresh("编辑器:光标离开后属性与整篇重排一致")
+        // 换字号:之前写的样式段全部作废
+        c.settings.fontSize = 18
+        c.update(text: text, isFocused: focus, isEnabled: true, placeholder: "")
+        tv.insertText("字", replacementRange: tv.selectedRange())
+        sameAsFresh("编辑器:换字号后打字,属性与整篇重排一致")
+        c.settings.fontSize = 16
+        c.update(text: text, isFocused: focus, isEnabled: true, placeholder: "")
+
+        // 很长的行里的裸链接
+        let filler = String(repeating: "很长的一段话，", count: 420)       // 2940 个单元,超过 linkSyncLimit
+        doc = filler + "见 https://example.com/a 然后 " + filler
+        load(doc)
+        let firstURL = ns(doc).range(of: "https://example.com/a")
+        check(c.styler.link(at: firstURL.location + 2)?.absoluteString == "https://example.com/a" && !c.styler.lines[0].linksPending,
+              "编辑器:很长的行打开时裸链接当场识别", { "" })
+        tv.insertText("尾", replacementRange: tv.selectedRange())
+        check(c.styler.lines[0].linksPending && c.styler.link(at: firstURL.location + 2)?.absoluteString == "https://example.com/a",
+              "编辑器:长行里打字不重新识别,离得远的裸链接先沿用着", { "" })
+        tv.insertText(" https://new.example.org/x", replacementRange: tv.selectedRange())
+        let newURL = ns(tv.string).range(of: "https://new.example.org/x")
+        check(c.styler.lines[0].linksPending && c.styler.link(at: newURL.location + 2) == nil, "编辑器:长行里新打出来的链接等后台识别", { "" })
+        c.styler.scanPendingLinks()
+        waitLinkScan()
+        check(!c.styler.lines[0].linksPending && c.styler.link(at: newURL.location + 2)?.absoluteString == "https://new.example.org/x"
+              && c.styler.link(at: firstURL.location + 2)?.absoluteString == "https://example.com/a",
+              "编辑器:后台识别完,新旧链接都在", { String(describing: c.styler.lines[0].links.map(\.url)) })
+        sameAsFresh("编辑器:后台识别补上链接后属性与整篇重排一致")
+        // 紧贴着链接打字:这个链接可能被拉长,先收起,核对完再按整行识别的结果显示
+        tv.setSelectedRange(NSRange(location: NSMaxRange(firstURL), length: 0))
+        tv.insertText("字", replacementRange: tv.selectedRange())
+        check(c.styler.lines[0].linksPending && c.styler.link(at: firstURL.location + 2) == nil, "编辑器:紧贴裸链接打字,先收起等核对",
+              { "待核对 \(c.styler.lines[0].linksPending)，链接 \(String(describing: c.styler.lines[0].links.map(\.range)))，光标 \(caret())，这里=\(String(describing: c.styler.link(at: firstURL.location + 2)))，行=\(c.styler.lines.count) 行首=\(c.styler.lines[0].range.location)" })
+        c.styler.scanPendingLinks()
+        waitLinkScan()
+        let wholeLine = (tv.string as NSString).substring(with: c.styler.lines[0].range)
+        check(!c.styler.lines[0].linksPending && c.styler.lines[0].links == MarkdownParser.detectLinks(in: wholeLine),
+              "编辑器:长行最终的裸链接与整行当场识别一致", { "\(c.styler.lines[0].links) 对 \(MarkdownParser.detectLinks(in: wholeLine))" })
+        sameAsFresh("编辑器:核对后属性与整篇重排一致")
+        // 扫描还没回来文本又变了:过期的结果不采用(按当前文本重新排一次就是对的)
+        tv.setSelectedRange(NSRange(location: (tv.string as NSString).length, length: 0))
+        tv.insertText(" https://later.example.net/y", replacementRange: tv.selectedRange())
+        c.styler.scanPendingLinks()
+        tv.insertText("又改了", replacementRange: tv.selectedRange())
+        c.styler.scanPendingLinks()
+        waitLinkScan()
+        let lineNow = (tv.string as NSString).substring(with: c.styler.lines[0].range)
+        check(c.styler.lines.allSatisfy { !$0.linksPending } && c.styler.lines[0].links == MarkdownParser.detectLinks(in: lineNow),
+              "编辑器:扫描期间文本又变了,以最后一次为准", { String(describing: c.styler.lines[0].links.map(\.url)) })
+        sameAsFresh("编辑器:连续改动后属性与整篇重排一致")
+        // 整行换掉(切换笔记、恢复版本):旧行剩不下什么,当场识别
+        box.text = "短的一行 https://swap.example.com/z"
+        c.update(text: text, isFocused: focus, isEnabled: true, placeholder: "")
+        let swapURL = ns(box.text).range(of: "https://swap.example.com/z")
+        check(c.styler.link(at: swapURL.location + 2)?.absoluteString == "https://swap.example.com/z" && c.styler.lines.allSatisfy { !$0.linksPending },
+              "编辑器:整行换掉时裸链接当场识别", { "" })
+        sameAsFresh("编辑器:切换笔记后属性与整篇重排一致")
         win.orderOut(nil)
     }
 
