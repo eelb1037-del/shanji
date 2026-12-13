@@ -192,6 +192,11 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         guard let storage else { return }
         restyling = true
         defer { restyling = false }
+        // 整次重排包成一个编辑事务：排版器只在最后收到一次通知。不包的话每写一行属性都会
+        // 通知一次，排版器每次回头把前面的属性重新修正一遍，打开长笔记的耗时随行数平方增长
+        // （2400 行实测 8 秒，包起来 0.45 秒）
+        storage.beginEditing()
+        defer { storage.endEditing() }
         if styleKey != settings.styleKey {
             fontCache.removeAll()
             paraCache.removeAll()
@@ -553,6 +558,8 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         guard !restyling else { return }
         restyling = true
         defer { restyling = false }
+        storage.beginEditing() // 同 restyle：一次通知
+        defer { storage.endEditing() }
         let s = storage.string as NSString
         for i in candidates where lines[i].hasHidden {
             let revealed = isRevealed(lines[i], sel)
@@ -1203,8 +1210,7 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
             // 外部赋值(恢复版本、吸收外部修改、切换笔记):整体替换,撤销栈清空
             let caret = min(textView.selectedRange().location, (value as NSString).length)
             replacingText = true
-            textView.string = value
-            styler.restyleAll()
+            textView.string = value // 整体替换本身就会触发一次全文重排（didProcessEditing），不必再排一遍
             replacingText = false
             textView.setSelectedRange(NSRange(location: caret, length: 0))
             if caret == 0 {
