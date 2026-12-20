@@ -4,26 +4,18 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 APP="build/闪记.app"
+# 用哪个 SDK、目标系统版本、有哪些源文件:和 test.sh 共用一份(见其中的说明)
+source swift-config.sh
 mkdir -p build
 STAGE=$(mktemp -d build/.shanji-build.XXXXXXXX)
 trap 'rm -rf "$STAGE"' EXIT
 STAGED_APP="$STAGE/闪记.app"
 mkdir -p "$STAGED_APP/Contents/MacOS"
 
-# 注:27.x SDK 的 SwiftUI 属性包装已改为宏,而 CommandLineTools 缺少 SwiftUIMacros 插件。
-# 本机存在 26.5 SDK 时用之;GitHub Actions 等全量 Xcode 环境用默认 SDK。
-SDK_265="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
-SDK_FLAG=""
-[ -d "$SDK_265" ] && SDK_FLAG="-sdk $SDK_265"
-
-# 注:显式 -target/-platform_version 压低 LC_BUILD_VERSION(minos 14.0 / sdk 26.5)。
-# 不指定时 swiftc 会把宿主版本(27.x)写进二进制,旧系统兼容性和语义上都更稳妥。
-# minos 最低 14.0:toolbar(removing:) 的要求。
-swiftc -O -swift-version 5 -parse-as-library \
+swiftc -O -parse-as-library \
   -module-cache-path build/.module-cache \
-  -target arm64-apple-macos14.0 \
-  -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker 26.5 \
-  $SDK_FLAG NoteStore.swift EditorStyle.swift NoteEditor.swift Snapshot.swift main.swift -o "$STAGED_APP/Contents/MacOS/Shanji"
+  $SHANJI_SWIFTC_FLAGS \
+  $SHANJI_SDK_FLAG $SHANJI_APP_SOURCES -o "$STAGED_APP/Contents/MacOS/Shanji"
 cp Info.plist "$STAGED_APP/Contents/Info.plist"
 mkdir -p "$STAGED_APP/Contents/Resources"
 cp packaging/AppIcon3.icns "$STAGED_APP/Contents/Resources/AppIcon3.icns"
