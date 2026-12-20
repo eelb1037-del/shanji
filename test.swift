@@ -487,6 +487,201 @@ struct RunTests {
             }
         })
 
+        // 22) 回归:一轮代码审查里属实的问题(2026-12)
+        // 标签统计和编辑器是同一套规则:行内代码、围栏代码块里的井号词不算标签
+        check(extractTags(from: "行内代码里的 `#todo` 不算,正文里的 #真标签 才算") == ["真标签"],
+              "标签解析:行内代码里的井号词不算标签")
+        check(extractTags(from: "~~~\n#波浪围栏里的标签\n~~~\n正文 #真标签") == ["真标签"],
+              "标签解析:跳过 ~~~ 围栏代码块")
+        check(extractTags(from: "```bash\necho '#围栏里'\n```\n#外面 #外面 #ffffff") == ["外面"],
+              "标签解析:``` 围栏里的标签不算,去重并排除色值")
+        // 对照组:编辑器逐行解析非代码行得到的标签
+        func editorTags(_ text: String) -> [String] {
+            let ns = text as NSString
+            let code = MarkdownParser.codeBlocks(in: ns)
+            var seen = Set<String>()
+            var result: [String] = []
+            for r in MarkdownParser.lineRanges(in: ns) {
+                let line = ns.substring(with: r)
+                let t = line.trimmingCharacters(in: .whitespaces)
+                guard !MarkdownParser.isFence(t), !code.contains(where: { NSIntersectionRange($0, r).length > 0 }) else { continue }
+                for style in MarkdownParser.inline(line, detected: MarkdownParser.detectLinks(in: line)) {
+                    if case .tag(let tag) = style.kind, seen.insert(tag).inserted { result.append(tag) }
+                }
+            }
+            return result
+        }
+        let tagSamples = [
+            "周会 #工作\n- [ ] 跟进 #todo\n`#不是` 和 [链接](https://a.com/x#fragment \"#也不是\")\n> 引用里的 #引用标签",
+            "```\n#代码里\n```\n标题行 #标题\n~~~python\n#x = 1\n~~~\n尾行 #尾",
+            "没有井号的一段。\nC# 和 https://a.com#anchor 都不算",
+        ]
+        check(tagSamples.allSatisfy { extractTags(from: $0) == editorTags($0) }, "标签解析:与编辑器的行内解析结果一致")
+        // 再随机拼 4000 段:标签、反引号、方括号、加粗、围栏的各种组合,和逐行解析逐一对得上
+        var seed: UInt64 = 20261220
+        func nextRandom() -> UInt64 { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return seed }
+        let pieces = ["#a", "#bb", "#fff", "#工作", "`", "``", "[", "](x)", "**", "~~", "x", " ", "\n", "```", "~~~",
+                      "\\[", "#", "a#b", "é#ü", "(`", ")", "[x](y"]
+        var mismatch: String?
+        for _ in 0..<4000 {
+            let count = Int(nextRandom() % 9) + 1
+            var text = ""
+            for _ in 0..<count {
+                let pick = Int(nextRandom() % UInt64(pieces.count))
+                text += pieces[pick]
+            }
+            if extractTags(from: text) != editorTags(text) { mismatch = text; break }
+        }
+        check(mismatch == nil, "标签解析:随机拼出的 4000 段文本上与逐行解析一致"
+                + (mismatch.map { "；不一致:\($0.debugDescription) → \(extractTags(from: $0)) 对 \(editorTags($0))" } ?? ""))
+
+        // 搜索:İ(U+0130)完整小写后是「i + 上面的点」两个字素,字节路径会在字素内部命中,和 contains 不一致;
+        // 更要紧的是搜 istanbul 找不到「İstanbul」
+        let dotted = folded("去 İstanbul 开会")
+        check(search(dotted, contains: "i") == dotted.contains("i") && search(dotted, contains: "istanbul"),
+              "搜索:「İstanbul」能被 istanbul 搜到,搜 i 的结论与 contains 一致")
+
+        // 删除的目标必须是确认的那一条。当前笔记在磁盘上被别的工具删掉、应用还没同步时,
+        // 保存前的同步会把选中项换成另一条——删除不能落到那一条上
+        let driftDir = dir.appendingPathComponent("drift", isDirectory: true)
+        try! fm.createDirectory(at: driftDir, withIntermediateDirectories: true)
+        var trashedFiles: [String] = []
+        let driftDefaults = MemoryDefaults()
+        let drift = NoteStore(directory: driftDir, defaults: driftDefaults)
+        drift.showsSaveFailureAlert = false
+        drift.trashHandler = { url in trashedFiles.append(url.lastPathComponent); try fm.removeItem(at: url) }
+        drift.createNote(titled: "甲")
+        drift.createNote(titled: "乙")
+        check(drift.selectedId == "乙" && fm.fileExists(atPath: driftDir.appendingPathComponent("甲.md").path), "删除:准备工作(选中「乙」)")
+        try! fm.removeItem(at: driftDir.appendingPathComponent("乙.md"))
+        drift.deleteSelected()
+        check(trashedFiles.isEmpty && fm.fileExists(atPath: driftDir.appendingPathComponent("甲.md").path),
+              "删除:选中的笔记已被外部删掉时,不动别的笔记")
+
+        // 读不了笔记目录(权限被收回、磁盘没挂载):同步不能把列表清空,要说明原因
+        let countBeforeBlindSync = drift.notes.count
+        let selectionBeforeBlindSync = drift.selectedId
+        try! fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: driftDir.path)
+        drift.syncExternalEdits()
+        try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: driftDir.path)
+        check(drift.notes.count == countBeforeBlindSync && drift.selectedId == selectionBeforeBlindSync
+              && (drift.folderError ?? "").hasPrefix("读取笔记目录失败"),
+              "同步:目录读不了时列表保持原样,并给出原因")
+        drift.syncExternalEdits()
+        check(drift.folderError == nil, "同步:目录恢复可读后提示消失")
+        try! fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: driftDir.path)
+        drift.reloadNotes()
+        let draftAfterBlindReload = drift.draft
+        try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: driftDir.path)
+        check(drift.folderError != nil && drift.notes.count == countBeforeBlindSync
+              && drift.selectedId == selectionBeforeBlindSync && !draftAfterBlindReload.isEmpty,
+              "重新读取:目录读不了时列表、选中项、草稿都保持原样")
+        drift.reloadNotes()
+        check(drift.folderError == nil && drift.notes.count == countBeforeBlindSync
+              && drift.selectedId == selectionBeforeBlindSync && drift.draft == draftAfterBlindReload,
+              "重新读取:目录恢复后读得回来,接着选中原来那条")
+
+        // 切换到一个只有写权限的目录(列不出文件):拒绝切换,目录偏好不变
+        let locked = dir.appendingPathComponent("locked", isDirectory: true)
+        try! fm.createDirectory(at: locked, withIntermediateDirectories: true)
+        try! fm.setAttributes([.posixPermissions: 0o300], ofItemAtPath: locked.path)
+        let folderBeforeSwitch = drift.folder.standardizedFileURL
+        let switchedToLocked = drift.switchFolder(to: locked)
+        try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
+        check(!switchedToLocked && drift.folder.standardizedFileURL == folderBeforeSwitch
+              && driftDefaults.string(forKey: NoteStore.customFolderKey) == nil
+              && drift.notes.count == countBeforeBlindSync && drift.saveStatus.hasPrefix("切换目录失败"),
+              "切换目录:目标目录读不了时拒绝切换,偏好和列表都不变")
+
+        // 启动时目录就读不了:不能是「还没有笔记」的样子
+        let blind = dir.appendingPathComponent("blind", isDirectory: true)
+        try! fm.createDirectory(at: blind, withIntermediateDirectories: true)
+        try! fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: blind.path)
+        let blindStore = NoteStore(directory: blind, defaults: MemoryDefaults())
+        blindStore.showsSaveFailureAlert = false
+        let blindError = blindStore.folderError
+        try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: blind.path)
+        check(blindStore.notes.isEmpty && (blindError ?? "").hasPrefix("读取笔记目录失败"),
+              "启动:目录读不了时给出原因")
+        blindStore.syncExternalEdits()
+        blindStore.createNote()
+        blindStore.draft = "恢复之后写的"
+        check(blindStore.folderError == nil && blindStore.notes.count == 1
+              && blindStore.saveNow(id: blindStore.selectedId!),
+              "启动:目录恢复可读后提示消失,照常新建、保存")
+
+        // 按 id 删(确认对话框上写的那条):删别的笔记时当前笔记保持选中;目标已经不在了就什么都不动
+        let otherId = require(drift.notes.first { $0.id != drift.selectedId }?.id, "另一条笔记")
+        drift.delete(id: otherId)
+        check(trashedFiles.count == 1 && drift.selectedId == selectionBeforeBlindSync
+              && drift.notes.map(\.id) == [selectionBeforeBlindSync ?? ""],
+              "删除:按 id 删别的笔记,当前笔记保持选中")
+        drift.delete(id: "早就删掉的了")
+        check(trashedFiles.count == 1 && drift.notes.count == 1, "删除:按 id 删的笔记已经不在了,不动别的")
+        drift.createNote()
+        drift.draft = "有了标题\n正文"
+        drift.deleteSelected()
+        check(trashedFiles.last == "有了标题.md" && drift.notes.map(\.id) == [selectionBeforeBlindSync ?? ""]
+              && drift.selectedId == selectionBeforeBlindSync
+              && !fm.fileExists(atPath: driftDir.appendingPathComponent("未命名.md").path),
+              "删除:保存时「未命名」被改成标题名,删的还是同一条")
+
+        // 横幅上的按钮:只看有没有没存上的草稿。删除失败之后没有可重试的保存,横幅要能关
+        let afterDeleteFailure = statusBannerActions(unsavedDraft: store4.canSaveDraftCopy)
+        check(store4.saveStatus.hasPrefix("删除失败") && !afterDeleteFailure.canRetrySave && afterDeleteFailure.isDismissible,
+              "横幅:删除失败时不给「重试」,可以关掉")
+        let unsavedBanner = statusBannerActions(unsavedDraft: true)
+        check(unsavedBanner.canSaveDraftCopy && unsavedBanner.canRetrySave && !unsavedBanner.isDismissible,
+              "横幅:草稿没存上时给「另存草稿」「重试」,不能关掉")
+
+        // 快速跳转的判重:同名笔记排在候选的 12 条之外,也算已有同名笔记
+        let manyDir = dir.appendingPathComponent("many", isDirectory: true)
+        try! fm.createDirectory(at: manyDir, withIntermediateDirectories: true)
+        let base = Date().addingTimeInterval(-1000)
+        func write(_ name: String, _ text: String, _ order: Int) throws {
+            let url = manyDir.appendingPathComponent("\(name).md")
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.modificationDate: base.addingTimeInterval(Double(order))], ofItemAtPath: url.path)
+        }
+        try! write("目标", "目标\n最老的一条", 0)
+        for i in 1...13 { try! write("第 \(i) 条", "第 \(i) 条\n正文里提到 目标", i) }
+        try! write("TODO", "TODO\n待办 #待办", 20)
+        let many = NoteStore(directory: manyDir, defaults: MemoryDefaults())
+        let candidates = Array(many.notes.filter { n in
+            let q = "目标"
+            return n.title.lowercased().contains(q) || n.preview.lowercased().contains(q) || n.tags.contains { $0.lowercased().contains(q) }
+        }.prefix(12))
+        check(!candidates.contains { $0.title == "目标" }, "快速跳转:准备工作(同名笔记排在候选 12 条之外)")
+        check(many.hasNote(titled: "目标") && many.hasNote(titled: " 目标 ") && many.hasNote(titled: "todo")
+              && !many.hasNote(titled: "不存在的标题") && !many.hasNote(titled: ""),
+              "快速跳转:同名笔记排在候选之外也判得出重复,不分大小写")
+
+        // ⌘ 点击链接只打开网页、邮件和笔记目录里的附件
+        func opened(_ target: String, file: String? = nil) -> String {
+            openableLink(target, resolveRelative: { path in file.map { URL(fileURLWithPath: $0) } })?.absoluteString ?? "不打开"
+        }
+        check(opened("https://apple.com/a?b=1#c") == "https://apple.com/a?b=1#c" && opened("HTTP://Apple.com") == "HTTP://Apple.com"
+              && opened("mailto:a@b.com") == "mailto:a@b.com", "链接:网页和邮件地址可以打开")
+        check(opened("file:///Applications/Calculator.app") == "不打开" && opened("/Applications/Calculator.app") == "不打开"
+              && opened("ssh://host") == "不打开" && opened("x-apple.systempreferences:com.apple.preference.security") == "不打开",
+              "链接:本地文件、本地路径、自定义协议不打开")
+        check(opened(".assets/手册.pdf", file: "/tmp/notes/.assets/手册.pdf") == "file:///tmp/notes/.assets/%E6%89%8B%E5%86%8C.pdf"
+              && opened("不存在的附件.pdf", file: nil) == "不打开" && opened("a b") == "不打开",
+              "链接:相对路径按笔记目录里的附件找,找不到就不打开")
+        check(search(folded("1️⃣ 第一步"), contains: "1") && !folded("1️⃣ 第一步").contains("1"),
+              "搜索:正文自带的组合字符里也搜得到键帽上的 1(有意的)")
+
+        // 链接带标题是合法写法,要照常识别(原始字符串里的 "" 是一个双引号)
+        func linkKinds(_ s: String) -> [String] {
+            MarkdownParser.inline(s).map { if case .link(let u) = $0.kind { return "link(\(u))" } else { return "other" } }
+        }
+        let titledImage = MarkdownParser.line(#"![图](.assets/a.png "标题")"#, isTitle: false).kind
+        check(linkKinds(#"[苹果](https://apple.com "标题")"#) == ["link(https://apple.com)"]
+              && linkKinds("[苹果](https://apple.com '标题')") == ["link(https://apple.com)"]
+              && linkKinds(#"[苹果](https://apple.com "他说\"好\"")"#) == ["link(https://apple.com)"]
+              && titledImage == .image(alt: "图", path: ".assets/a.png"),
+              "行内:带标题的链接和图片照常识别")
+
         if failures.isEmpty {
             print("✅ 全部 \(passed) 项测试通过")
         } else {

@@ -845,6 +845,12 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         return resolveAssetURL?(path)
     }
 
+    /// ⌘ 点击的位置是不是链接;给出链接的原始目标。能不能打开由 openableLink 决定
+    func linkTarget(at index: Int) -> String? {
+        guard let storage, (storage.string as NSString).length > 0 else { return nil }
+        return storage.attribute(.noteLink, at: min(index, storage.length - 1), effectiveRange: nil) as? String
+    }
+
     /// ⌘ 点击的位置是不是链接
     func link(at index: Int) -> URL? {
         guard let storage, (storage.string as NSString).length > 0 else { return nil }
@@ -1110,7 +1116,7 @@ final class NoteTextView: NSTextView {
     override func mouseDown(with event: NSEvent) {
         if event.modifierFlags.contains(.command), let styler, let container = textContainer, let lm = layoutManager {
             let index = characterIndex(at: event, lm: lm, container: container)
-            if let url = styler.link(at: index) {
+            if let target = styler.linkTarget(at: index), let url = openableLink(target, resolveRelative: { styler.resolveAssetURL?($0) }) {
                 NSWorkspace.shared.open(url)
                 return
             }

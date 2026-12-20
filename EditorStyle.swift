@@ -160,6 +160,91 @@ enum MarkdownParser {
         return result
     }
 
+    /// 围栏代码块(连围栏行本身)里的字符换成空格,换行保留。标签统计用它把代码遮掉,
+    /// 这样侧栏里的标签和编辑器的高亮是同一套规则。没有围栏时原样返回
+    static func maskingFencedCode(_ text: String) -> String {
+        // 先逐字节找「连着三个反引号 / 三个波浪线」,没有就不可能有围栏。String.contains("```") 在一篇
+        // 几百字的笔记上要十几微秒,每篇启动时都跑不起
+        var run = 0
+        var previous: UInt8 = 0
+        for byte in text.utf8 {
+            if byte == 0x60 || byte == 0x7E {                       // ` ~
+                run = byte == previous ? run + 1 : 1
+                previous = byte
+                if run >= 3 { break }
+            } else {
+                run = 0
+                previous = 0
+            }
+        }
+        guard run >= 3 else { return text }
+        let s = text as NSString
+        guard s.length > 0 else { return text }
+        var chars = [unichar](repeating: 0, count: s.length)
+        s.getCharacters(&chars, range: NSRange(location: 0, length: s.length))
+        // 与 codeBlocks(in:) 同一套走法:遇到围栏行就开 / 关,开着的里面的行都遮掉。只看每行开头几个字符,不在行上生成子串
+        var open = false
+        for r in lineRanges(in: s) {
+            if isFenceLine(s, r) {
+                open.toggle()
+                for i in r.location..<NSMaxRange(r) { chars[i] = 32 }
+            } else if open {
+                for i in r.location..<NSMaxRange(r) { chars[i] = 32 }
+            }
+        }
+        return String(decoding: chars, as: UTF16.self)
+    }
+
+    /// 这一行(去了首尾空白之后)是不是围栏行,与 isFence(_) 同一个判断
+    private static func isFenceLine(_ s: NSString, _ r: NSRange) -> Bool {
+        var i = r.location
+        let end = NSMaxRange(r)
+        while i < end, let scalar = UnicodeScalar(s.character(at: i)), CharacterSet.whitespaces.contains(scalar) { i += 1 }
+        guard i + 3 <= end else { return false }
+        let a = s.character(at: i), b = s.character(at: i + 1), c = s.character(at: i + 2)
+        return (a == 0x60 && b == 0x60 && c == 0x60) || (a == 0x7E && b == 0x7E && c == 0x7E)
+    }
+
+    /// 正文里的标签(去重,保持出现顺序),和 inline() 认定的一样:行内代码、Markdown 链接里的井号词不算。
+    /// 侧栏的标签统计走这里,不必把每一行的行内样式都算出来(那样每篇要贵三倍,启动明显变慢):
+    /// 标签正则只扫一遍全文,有命中的那一行再跑代码、链接两个正则来排除——能盖住标签的只有这两样
+    /// (加粗、斜体排在标签之后,挡不住它)。和 inline() 一样,压在代码上的链接不算数。
+    /// 裸链接不识别:那是给鼠标点用的,识别器又慢;网址里的 #片段 因而仍会被当成标签(和以前一样)。
+    /// 围栏代码块由调用方先遮掉(见 maskingFencedCode)
+    static func tags(in text: String) -> [String] {
+        let s = text as NSString
+        var seen = Set<String>()
+        var result: [String] = []
+        var checkedLine = NSRange(location: NSNotFound, length: 0)
+        var covering: [NSRange] = []
+        for m in inlineTag.matches(in: text, range: NSRange(location: 0, length: s.length)) {
+            let line = s.lineRange(for: m.range)   // 连结尾的换行一起取;代码和链接的正则都不跨行
+            if line.location != checkedLine.location {
+                checkedLine = line
+                covering = []
+                let lineText = s.substring(with: line)
+                // 每调用一次系统正则都有几微秒的固定开销:行里没有反引号就不可能有行内代码,没有方括号就不可能有链接
+                let hasCode = lineText.contains("`"), hasLink = lineText.contains("[")
+                if hasCode || hasLink {
+                    let range = NSRange(location: 0, length: (lineText as NSString).length)
+                    if hasCode { covering = codeSpan.matches(in: lineText, range: range).map(\.range) }
+                    if hasLink {
+                        let code = covering
+                        covering += link.matches(in: lineText, range: range).map(\.range)
+                            .filter { l in !code.contains { NSIntersectionRange($0, l).length > 0 } }
+                    }
+                }
+            }
+            // covering 是相对这一行的,标签的位置换成同一个坐标系再比
+            let r = NSRange(location: m.range.location - line.location, length: m.range.length)
+            if covering.contains(where: { NSIntersectionRange($0, r).length > 0 }) { continue }
+            let tag = ownString(s.substring(with: m.range(at: 1)))
+            if looksLikeHexColor(tag) { continue }
+            if seen.insert(tag).inserted { result.append(tag) }
+        }
+        return result
+    }
+
     /// 解析一行;返回值里的偏移都相对行首
     static func line(_ text: String, isTitle: Bool) -> LineStyle {
         let s = text as NSString
@@ -298,6 +383,31 @@ func statusTone(_ status: String) -> StatusTone {
     if ["失败", "未能", "无法", "仍保留"].contains(where: { s.contains($0) }) { return .alert }
     if s.hasPrefix("已打开") { return .silent }
     return .brief
+}
+
+/// 常驻横幅上给哪些操作。只看状态不看文案:文案是给人读的,按里面的字猜该做什么迟早对不上——
+/// 「删除失败」「备份失败」「切换目录失败」都带「失败」,可重试的却只有保存。
+/// - 有没存上的草稿:给「另存草稿」「重试」(重试就是再存一次),并且不能关掉横幅,关了会让人以为已经存上了
+/// - 其它出错提示(删除、新建、切换目录、备份、导出、目录读不了……):可以关掉;对应的命令就在原处,再做一遍即可
+struct StatusBannerActions: Equatable {
+    var canSaveDraftCopy: Bool
+    var canRetrySave: Bool
+    var isDismissible: Bool
+}
+
+func statusBannerActions(unsavedDraft canSaveDraftCopy: Bool) -> StatusBannerActions {
+    StatusBannerActions(canSaveDraftCopy: canSaveDraftCopy, canRetrySave: canSaveDraftCopy, isDismissible: !canSaveDraftCopy)
+}
+
+// MARK: - ⌘ 点击链接
+
+/// ⌘ 点击链接时可以交给系统打开的地址:网页(http / https)、邮件(mailto),以及笔记目录里的附件
+/// (没写协议的相对路径,交给 resolveRelative 找)。其余的不打开——file: 地址、自定义协议、本地路径:
+/// 笔记内容可能来自别处(同步、粘贴),不能让它借一次点击启动任意程序或打开任意文件
+func openableLink(_ target: String, resolveRelative: (String) -> URL?) -> URL? {
+    guard let url = URL(string: target) else { return nil }
+    guard let scheme = url.scheme?.lowercased() else { return resolveRelative(target) }
+    return ["http", "https", "mailto"].contains(scheme) ? url : nil
 }
 
 // MARK: - 主题

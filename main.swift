@@ -529,7 +529,15 @@ struct SidebarView: View {
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)      // 列表自己不画系统底色,露出主题的侧栏色
             .overlay {
-                if visible.isEmpty {
+                // 列表里还有(读不了目录之前留下的)笔记时不盖住它:那种情况下原因和「重新读取」在编辑区顶部的横幅里
+                if visible.isEmpty, store.folderError != nil {
+                    Text("无法读取笔记目录\n切回本应用时会自动重试,也可以在编辑区顶部点「重新读取」")
+                        .font(.system(size: 12))
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(4)
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 12)
+                } else if visible.isEmpty {
                     Text(store.query.isEmpty && store.tagFilter == nil ? "还没有笔记\n按 ⌘N 开始记录" : "没有匹配的笔记")
                         .font(.system(size: 12))
                         .multilineTextAlignment(.center)
@@ -546,9 +554,8 @@ struct SidebarView: View {
             titleVisibility: .visible
         ) {
             Button("移到废纸篓", role: .destructive) {
-                if let target = notePendingDelete, store.select(target.id) {
-                    store.deleteSelected()
-                }
+                // 按对话框上写的那条删。不先选中再删选中项:选中项在保存的过程中可能变掉
+                if let target = notePendingDelete { store.delete(id: target.id) }
                 notePendingDelete = nil
             }
         } message: {
@@ -652,7 +659,8 @@ struct EditorView: View {
     // 编辑器的焦点直接交给 AppKit 编辑器管(Binding),不走 SwiftUI 的 FocusState
     @State private var editorFocused = false
     @State private var showHistory = false
-    @State private var confirmDelete = false
+    /// 「移到废纸篓」确认对话框问的是哪一条:打开菜单时就定下来,对话框上写的和最后删的才是同一条
+    @State private var notePendingDelete: Note?
     @State private var showAppearance = false
     /// 顶栏里短暂显示的状态(保存中、已保存、已导出…);出错的走常驻横幅
     @State private var briefStatus = ""
@@ -661,12 +669,15 @@ struct EditorView: View {
     private var theme: EditorTheme { settings.theme }
     private var secondaryColor: Color { Color(nsColor: theme.secondary) }
 
-    /// 出错类状态:常驻在编辑区顶部,直到下一次状态更新
-    private var alertStatus: String? { statusTone(store.saveStatus) == .alert ? store.saveStatus : nil }
-    /// 保存/恢复失败不能一键关掉,免得用户以为已经存上了
-    private var alertIsDismissible: Bool {
-        !(alertStatus ?? "").contains("失败") && !(alertStatus ?? "").contains("未能")
+    /// 常驻在编辑区顶部,直到下一次状态更新。草稿没存上的提示最要紧;其次是目录读不了;最后是别的出错提示
+    private var alertStatus: String? {
+        if store.canSaveDraftCopy, statusTone(store.saveStatus) == .alert { return store.saveStatus }
+        return store.folderError ?? (statusTone(store.saveStatus) == .alert ? store.saveStatus : nil)
     }
+    /// 横幅上给哪些按钮、能不能关:只看有没有没存上的草稿,不看文案(见 statusBannerActions)
+    private var bannerActions: StatusBannerActions { statusBannerActions(unsavedDraft: store.canSaveDraftCopy) }
+    private var showsFolderError: Bool { alertStatus != nil && alertStatus == store.folderError }
+    private var alertIsDismissible: Bool { !showsFolderError && bannerActions.isDismissible }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -698,11 +709,14 @@ struct EditorView: View {
             }
         }
         .confirmationDialog(
-            "删除「\(store.currentNote?.title ?? "")」?",
-            isPresented: $confirmDelete,
+            "删除「\(notePendingDelete?.title ?? "")」?",
+            isPresented: Binding(get: { notePendingDelete != nil }, set: { if !$0 { notePendingDelete = nil } }),
             titleVisibility: .visible
         ) {
-            Button("移到废纸篓", role: .destructive) { store.deleteSelected() }
+            Button("移到废纸篓", role: .destructive) {
+                if let target = notePendingDelete { store.delete(id: target.id) }
+                notePendingDelete = nil
+            }
         } message: {
             Text("可以在废纸篓里找回。")
         }
@@ -791,7 +805,7 @@ struct EditorView: View {
         .frame(height: 46)
     }
 
-    /// 出错或需要用户处理的状态:常驻横幅。保存失败给「重试」,草稿与磁盘不一致给「另存草稿」
+    /// 出错或需要用户处理的状态:常驻横幅。有没存上的草稿给「另存草稿」「重试」;目录读不了给「重新读取」
     private func statusBanner(_ message: String) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -799,14 +813,19 @@ struct EditorView: View {
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
-            if store.canSaveDraftCopy {
+            if showsFolderError {
+                Button("重新读取") { store.reloadNotes() }
+                    .buttonStyle(.link)
+                    // 横幅顶部在系统标题栏热区里:叠一层捕获器才点得动
+                    .overlay(TopBandClickCatcher(toolTip: "重新读取笔记目录") { store.reloadNotes() })
+            }
+            if bannerActions.canSaveDraftCopy {
                 Button("另存草稿") { store.saveDraftCopy() }
                     .buttonStyle(.link)
                     .help("把当前草稿另存为新笔记,原笔记保持不变")
-                    // 横幅顶部在系统标题栏热区里:叠一层捕获器才点得动
                     .overlay(TopBandClickCatcher(toolTip: "把当前草稿另存为新笔记,原笔记保持不变") { store.saveDraftCopy() })
             }
-            if message.contains("失败"), store.isCurrentNoteEditable {
+            if bannerActions.canRetrySave {
                 Button("重试") { store.flushPendingSave() }
                     .buttonStyle(.link)
                     .overlay(TopBandClickCatcher(toolTip: "再试一次保存") { store.flushPendingSave() })
@@ -975,7 +994,7 @@ struct EditorView: View {
         }
         commands.append(("全部备份 (ZIP)…", "", nil, { exportBackup() }))
         if store.currentNote != nil {
-            commands.append(("移到废纸篓…", "", .destructive, { confirmDelete = true }))
+            commands.append(("移到废纸篓…", "", .destructive, { notePendingDelete = store.currentNote }))
         }
         return commands
     }
@@ -1019,8 +1038,10 @@ struct QuickSwitcherOverlay: View {
         }.prefix(12))
     }
 
+    /// 关键词已经是某条笔记的标题就不再提供「新建」,免得建出「标题-2」。要在全部笔记里找:
+    /// 同名笔记排在候选的 12 条之外时,只看候选就会漏掉
     private var canCreateNew: Bool {
-        !trimmed.isEmpty && !matches.contains { $0.title.caseInsensitiveCompare(trimmed) == .orderedSame }
+        !trimmed.isEmpty && !store.hasNote(titled: trimmed)
     }
 
     private var totalItems: Int { matches.count + (canCreateNew ? 1 : 0) }

@@ -8,31 +8,11 @@ import Darwin
 
 // MARK: - 纯文本工具
 
-// 井号前不能紧跟字母/数字/下划线/井号/&(排除 URL 锚点、十六进制色值、C# 等)
-let tagRegex = try! NSRegularExpression(pattern: "(?<![\\p{L}\\p{N}_#&])#([\\p{L}\\p{N}_-]{1,32})")
-
-/// 纯十六进制色值(#fff / #ffffff)不算标签
-private func looksLikeHexColor(_ tag: String) -> Bool {
-    tag.range(of: "^[0-9a-fA-F]{3}([0-9a-fA-F]{3})?$", options: .regularExpression) != nil
-}
-
-/// 从正文提取标签(去重,保持出现顺序;跳过 ``` 围栏代码块)
+/// 从正文提取标签(去重,保持出现顺序)。和编辑器的高亮是同一套规则(MarkdownParser.tags):
+/// 行内代码、链接、围栏代码块里的井号词都不算——侧栏里列出来的标签,编辑器里一定点得动
 func extractTags(from text: String) -> [String] {
-    let segments = text.components(separatedBy: "```")
-    let prose = segments.enumerated()
-        .filter { $0.offset % 2 == 0 }   // 偶数段 = 代码块之外
-        .map { $0.element }
-        .joined(separator: "\n")
-    let ns = prose as NSString
-    let range = NSRange(location: 0, length: ns.length)
-    var seen = Set<String>()
-    var result: [String] = []
-    for m in tagRegex.matches(in: prose, range: range) {
-        let tag = ns.substring(with: m.range(at: 1))
-        if looksLikeHexColor(tag) { continue }
-        if seen.insert(tag).inserted { result.append(tag) }
-    }
-    return result
+    guard text.contains("#") else { return [] }
+    return MarkdownParser.tags(in: MarkdownParser.maskingFencedCode(text))
 }
 
 /// 统一换行符(CRLF/CR → LF):否则 split 按 \n 不切分,标题/预览会拿到整篇
@@ -108,9 +88,13 @@ func slug(_ title: String) -> String {
 
 // MARK: - 搜索匹配
 
-/// 搜索用的折叠:转小写并规范成 NFC。两边都过这一道之后,普通字符的字节序列相等就等价于按字符比较相等
+/// 搜索用的折叠:转小写并规范成 NFC。两边都过这一道之后,普通字符的字节序列相等就等价于按字符比较相等。
+/// İ(U+0130)先换成 i:按完整规则它小写成「i + 上面的点」两个字素,搜 istanbul 会找不到「İstanbul」
 func folded(_ s: String) -> String {
-    s.lowercased().precomposedStringWithCanonicalMapping
+    var t = s
+    // 先用一次快速的字节查找判断有没有,绝大多数文本到这一步就完了
+    if t.utf8.contains(0xC4) { t = t.replacingOccurrences(of: "\u{0130}", with: "i") }
+    return t.lowercased().precomposedStringWithCanonicalMapping
 }
 
 /// 查询词是否只由「自成一字」的字符组成:西文、数字、通用标点、中日韩文字与全角符号。
@@ -131,7 +115,9 @@ private func isSelfContainedNeedle(_ needle: String) -> Bool {
 }
 
 /// 在 NFC 的小写文本里找查询词(两边都经过 folded)。普通查询词直接比字节:Swift 的 contains 要逐个
-/// 字素簇走完整篇正文,几千篇笔记时每敲一键十几毫秒。其它查询词(带附加符号、表情等)退回 contains
+/// 字素簇走完整篇正文,几千篇笔记时每敲一键十几毫秒。其它查询词(带附加符号、表情等)退回 contains。
+/// 有一处和 contains 不同,是有意的:字节命中不管字素簇的边界,正文里自带组合符的字符(键帽 1️⃣、
+/// 带附加符号的字母)也能被单独搜到——屏幕上看得见的字就搜得到
 func search(_ text: String, contains needle: String) -> Bool {
     guard !isSelfContainedNeedle(needle) else {
         var text = text, needle = needle
@@ -216,6 +202,9 @@ final class NoteStore: ObservableObject {
     @Published var query = "" { didSet { refreshDerivedState() } }
     @Published var tagFilter: String? { didSet { refreshDerivedState() } }
     @Published var saveStatus = ""
+    /// 笔记目录读不出来(权限被收回、磁盘没挂载、iCloud 目录异常)。不是 nil 时界面上不能显示成「还没有笔记」;
+    /// 下一次读到目录(同步、重新读取、切换目录)时自动清除。不放进 saveStatus:那是一句会被下一次状态顶掉的话
+    @Published private(set) var folderError: String?
     @Published private(set) var canSaveDraftCopy = false
     @Published private(set) var visibleNotes: [Note] = []
     @Published private(set) var allTags: [TagItem] = []
@@ -302,6 +291,13 @@ final class NoteStore: ObservableObject {
         do {
             try fm.createDirectory(at: target, withIntermediateDirectories: true)
             try fm.createDirectory(at: target.appendingPathComponent(".history", isDirectory: true), withIntermediateDirectories: true)
+        } catch {
+            saveStatus = "切换目录失败：\(error.localizedDescription)"
+            return false
+        }
+        // 目录建得出来也要读得进去:只有写权限的目录列不出文件,切过去看到的就是一片空白。先真的列一次
+        do {
+            _ = try listNoteFiles(in: target)
         } catch {
             saveStatus = "切换目录失败：\(error.localizedDescription)"
             return false
@@ -473,19 +469,38 @@ final class NoteStore: ObservableObject {
 
     // MARK: 读取
 
+    /// 笔记目录下的 .md 文件。读不到目录时抛错——调用方不能把它当成「没有笔记」
+    private func listNoteFiles(in folder: URL) throws -> [URL] {
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])
+        return files.filter { $0.pathExtension == "md" }
+    }
+
+    /// 重新读一遍目录(目录读不了的时候界面上的「重新读取」)。没读到的话列表、选中项、草稿都不动
+    func reloadNotes() {
+        loadAll()
+        guard folderError == nil else { return }
+        select(notes.contains { $0.id == selectedId } ? selectedId : notes.first?.id)
+    }
+
     func loadAll() {
-        let fm = FileManager.default
-        let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])) ?? []
+        let mdFiles: [URL]
+        do {
+            mdFiles = try listNoteFiles(in: folder)
+        } catch {
+            // 读不到就保持原来的列表不动,只说明原因。清空的话,一次读失败看起来就是「笔记全没了」
+            folderError = "读取笔记目录失败：\(error.localizedDescription)"
+            return
+        }
+        folderError = nil
         var list: [Note] = []
         contentCache = [:]
         fileMetaCache = [:]
         lowercaseBodies = [:]
         lowercaseTitles = [:]
         lastQuery = ""
-        list.reserveCapacity(files.count)
+        list.reserveCapacity(mdFiles.count)
         // 只看 .md:内部文件(.pins.json/.seeded)与 .history 目录天然不匹配;
         // 不再用「点开头」当隐藏判据,否则「.config 备忘.md」这类笔记会消失
-        let mdFiles = files.filter { $0.pathExtension == "md" }
         readAsBatch(mdFiles) { coordinator, url in
             let content = try? readNoteFile(url, coordinator: coordinator)
             let id = url.deletingPathExtension().lastPathComponent
@@ -601,6 +616,13 @@ final class NoteStore: ObservableObject {
     var currentNote: Note? { notes.first { $0.id == selectedId } }
     var isCurrentNoteEditable: Bool { selectedId.flatMap { contentCache[$0] } != nil }
 
+    /// 是否已经有这个标题的笔记(不分大小写)。快速跳转据此决定还要不要提供「新建」:得看全部笔记,
+    /// 只在候选的前几条里找的话,同名笔记排在后面就会建出「标题-2」。走标题的小写副本,几千篇也只是一次查表
+    func hasNote(titled title: String) -> Bool {
+        let q = folded(title.trimmingCharacters(in: .whitespacesAndNewlines))
+        return !q.isEmpty && notes.contains { lowercaseTitle($0.title, of: $0.id) == q }
+    }
+
     /// 缓存派生的可见列表与标签统计:仅在笔记列表/筛选/搜索/置顶变动时重算,敲字零开销
     private func refreshDerivedState() {
         var counts: [String: Int] = [:]
@@ -708,16 +730,23 @@ final class NoteStore: ObservableObject {
 
     /// 同步外部修改：更新当前笔记(仅当本地无未保存草稿)，并感知目录内外部新增/删除/修改的 .md 文件
     func syncExternalEdits() {
-        let fm = FileManager.default
         let currentId = selectedId
         let currentCached = currentId.flatMap { contentCache[$0] }
         let hasUnsavedDraft = currentId != nil && currentCached != nil && draft != currentCached
 
-        // 列目录时一并预取修改时间和大小:后面 fileMeta 直接命中 URL 上的缓存,不必再逐个 stat
-        let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])) ?? []
+        let mdFiles: [URL]
+        do {
+            // 列目录时一并预取修改时间和大小:后面 fileMeta 直接命中 URL 上的缓存,不必再逐个 stat
+            mdFiles = try listNoteFiles(in: folder)
+        } catch {
+            // 读不到目录不等于笔记都没了:什么都不动,只说明原因(动了的话整份列表会被清空)
+            folderError = "读取笔记目录失败：\(error.localizedDescription)"
+            return
+        }
+        if folderError != nil { folderError = nil }
         var diskURLs: [String: URL] = [:]
-        diskURLs.reserveCapacity(files.count)
-        for url in files where url.pathExtension == "md" {
+        diskURLs.reserveCapacity(mdFiles.count)
+        for url in mdFiles {
             diskURLs[url.deletingPathExtension().lastPathComponent] = url
         }
 
@@ -868,9 +897,11 @@ final class NoteStore: ObservableObject {
         }
     }
 
-    /// 调用方可据此决定是否继续切换、删除或退出
+    /// 调用方可据此决定是否继续切换、删除或退出。
+    /// syncExternal:没有待保存的改动时顺手做一次外部同步。删除时关掉它——同步可能因为「当前笔记被外部
+    /// 删掉」而切换选中项,调用方接着按选中项做事就会做到另一条笔记上
     @discardableResult
-    func flushPendingSave() -> Bool {
+    func flushPendingSave(syncExternal: Bool = true) -> Bool {
         let hadPendingSave = saveTask != nil
         saveTask?.cancel()
         saveTask = nil
@@ -880,7 +911,7 @@ final class NoteStore: ObservableObject {
                 canSaveDraftCopy = false
                 didAlertSaveFailure = false
             }
-            syncExternalEdits()
+            if syncExternal { syncExternalEdits() }
             return true
         }
         return saveNow(id: id)
@@ -1088,9 +1119,27 @@ final class NoteStore: ObservableObject {
 
     /// 移到废纸篓(可在 Finder 找回);废纸篓失败时不删任何东西,历史跟随正文一起进废纸篓
     func deleteSelected() {
-        guard flushPendingSave() else { return }
-        guard let id = selectedId, let idx = notes.firstIndex(where: { $0.id == id }) else { return }
+        guard let target = selectedId else { return }
+        delete(id: target)
+    }
+
+    /// 删除指定的那一条。target 用确认对话框上写的那条笔记的 id:目标要在保存之前定下来,
+    /// 见 flushPendingSave(syncExternal:)
+    func delete(id target: String) {
+        let selectionBefore = selectedId
+        guard flushPendingSave(syncExternal: false) else { return }
+        let id: String
+        if notes.contains(where: { $0.id == target }) {
+            id = target
+        } else if selectionBefore == target, let renamed = selectedId, notes.contains(where: { $0.id == renamed }) {
+            id = renamed   // 刚才保存时「未命名」被改成了标题名:同一条笔记换了 id。没做同步,选中项只会因它而变
+        } else {
+            return         // 已经不在列表里了
+        }
+        guard let idx = notes.firstIndex(where: { $0.id == id }) else { return }
         let url = notes[idx].url
+        // 文件在磁盘上已经没了(被别的工具删掉,应用还没同步):只把列表刷新一下
+        guard FileManager.default.fileExists(atPath: url.path) else { syncExternalEdits(); return }
         let trash: (URL) throws -> Void = trashHandler ?? { u in
             try FileManager.default.trashItem(at: u, resultingItemURL: nil)
         }
@@ -1111,7 +1160,8 @@ final class NoteStore: ObservableObject {
         notes.remove(at: idx)
         if pinnedIds.remove(id) != nil { savePins() }
         refreshDerivedState()
-        openNote(notes.first?.id)
+        // 删的不是当前笔记时(右键菜单删别的条目)保持选中不变
+        if selectedId == id { openNote(notes.first?.id) }
         validateTagFilter()
         if !historyTrashed { saveStatus = "正文已移到废纸篓 · 历史快照仍保留在原目录" }
     }
@@ -1120,10 +1170,10 @@ final class NoteStore: ObservableObject {
         // 用目录内 .seeded 标记而不是「没有 .md」判断:
         // 用户删光笔记后,下次启动不应再生成欢迎笔记
         let marker = folder.appendingPathComponent(".seeded")
-        let hasMd = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [])
-            .contains { $0.pathExtension == "md" }
+        // 目录读不了时不知道里面有没有笔记:不写欢迎笔记,也不写标记
+        guard let mdFiles = try? listNoteFiles(in: folder) else { return }
         guard !FileManager.default.fileExists(atPath: marker.path) else { return }
-        if hasMd {
+        if !mdFiles.isEmpty {
             try? Data().write(to: marker, options: .withoutOverwriting)
             return
         }
