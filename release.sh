@@ -13,11 +13,15 @@ if ! [[ "$VER" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 1
 fi
 NUM="${VER#v}"
-# 自己写的更新说明按调用时所在的目录找(下面会 cd 进仓库目录)
+# 自己写的更新说明:相对路径按调用时所在的目录找(下面会 cd 进仓库目录),绝对路径原样用。
+# 判断是不是绝对路径要用 case 的模式匹配;在 [ ] 里写 != "/*" 是按字面比较,永远成立,
+# 绝对路径也会被拼上当前目录(2026-12 发 v0.3.4 时踩到)
 NOTES_SRC="${RELEASE_NOTES:-}"
-if [ -n "$NOTES_SRC" ] && [ "$NOTES_SRC" != "/*" ]; then
-  NOTES_SRC="$PWD/$NOTES_SRC"
-fi
+case "$NOTES_SRC" in
+  "") ;;
+  /*) ;;
+  *) NOTES_SRC="$PWD/$NOTES_SRC" ;;
+esac
 cd "$(dirname "$0")"
 
 APP="build/闪记.app"
