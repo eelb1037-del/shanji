@@ -202,6 +202,9 @@ final class NoteStore: ObservableObject {
     @Published var query = "" { didSet { refreshDerivedState() } }
     @Published var tagFilter: String? { didSet { refreshDerivedState() } }
     @Published var saveStatus = ""
+    /// 最近一次保存/恢复失败的完整文案。独立于 saveStatus:导出、备份等普通状态会改写 saveStatus,
+    /// 但没存上的草稿警告不能跟着消失;只有成功保存、草稿另存或切换笔记才清除
+    @Published private(set) var saveFailure: String?
     /// 笔记目录读不出来(权限被收回、磁盘没挂载、iCloud 目录异常)。不是 nil 时界面上不能显示成「还没有笔记」;
     /// 下一次读到目录(同步、重新读取、切换目录)时自动清除。不放进 saveStatus:那是一句会被下一次状态顶掉的话
     @Published private(set) var folderError: String?
@@ -709,6 +712,22 @@ final class NoteStore: ObservableObject {
         return !q.isEmpty && notes.contains { lowercaseTitle($0.title, of: $0.id) == q }
     }
 
+    /// 快速跳转(⌘K)的候选:与侧栏搜索同一套 folded/search 语义(大小写、İ 等折叠一致,
+    /// 不再和 hasNote(titled:) 各用一套)。精确同名的笔记提到最前再截断——它修改时间旧、
+    /// 排在候选之外时,回车也不该跳到一条模糊匹配的笔记上
+    func quickMatches(_ keyword: String, limit: Int = 12) -> [Note] {
+        let q = folded(keyword.trimmingCharacters(in: .whitespacesAndNewlines))
+        if q.isEmpty { return Array(notes.prefix(limit)) }
+        let hits = notes.filter { n in
+            if search(lowercaseTitle(n.title, of: n.id), contains: q) { return true }
+            if !n.preview.isEmpty, search(folded(n.preview), contains: q) { return true }
+            return n.tags.contains { search(folded($0), contains: q) }
+        }
+        let exact = hits.filter { lowercaseTitle($0.title, of: $0.id) == q }
+        let rest = hits.filter { lowercaseTitle($0.title, of: $0.id) != q }
+        return Array((exact + rest).prefix(limit))
+    }
+
     /// 缓存派生的可见列表与标签统计:仅在笔记列表/筛选/搜索/置顶变动时重算,敲字零开销
     private func refreshDerivedState() {
         var counts: [String: Int] = [:]
@@ -769,8 +788,16 @@ final class NoteStore: ObservableObject {
     @discardableResult
     func select(_ id: String?) -> Bool {
         let previousId = selectedId
+        // 保存前有没有待保存改动:选中项在 flush 后变了,只有真的保存过才可能是「未命名」改名;
+        // 没改过字的话,那是同步发现当前笔记被外部删除而切换了选中项,不能按改名处理
+        let hadDraftChanges = previousId.flatMap { contentCache[$0] }.map { draft != $0 } ?? false
         guard flushPendingSave() else { return false }
-        if id == previousId && selectedId != previousId { return true } // 保存时重命名
+        if id == previousId, selectedId != previousId {
+            if hadDraftChanges { return true } // 保存时重命名
+            // 外部删除导致的选中项切换:目标还在就打开它,不在就保留同步选中的笔记
+            if let id, notes.contains(where: { $0.id == id }) { openNote(id) }
+            return true
+        }
         openNote(id)
         return true
     }
@@ -778,6 +805,7 @@ final class NoteStore: ObservableObject {
     private func openNote(_ id: String?) {
         selectedId = id
         canSaveDraftCopy = false
+        saveFailure = nil
         didAlertSaveFailure = false
         guard let id, let note = currentNote else {
             selectedId = nil
@@ -995,6 +1023,7 @@ final class NoteStore: ObservableObject {
             if hadPendingSave || canSaveDraftCopy {
                 saveStatus = "已保存 \(clockString(Date()))"
                 canSaveDraftCopy = false
+                saveFailure = nil
                 didAlertSaveFailure = false
             }
             if syncExternal { syncExternalEdits() }
@@ -1035,6 +1064,7 @@ final class NoteStore: ObservableObject {
         }
         didAlertSaveFailure = false
         canSaveDraftCopy = false
+        saveFailure = nil
         contentCache[note.id] = content
         if draft != content { draft = content }
         let renamed = renameIfNeeded(id: note.id)
@@ -1050,6 +1080,7 @@ final class NoteStore: ObservableObject {
     private func reportSaveFailure(_ reason: String, restoring: Bool) -> Bool {
         let action = restoring ? "恢复" : "保存"
         saveStatus = "\(action)失败：\(reason)"
+        saveFailure = saveStatus
         canSaveDraftCopy = selectedId.flatMap { contentCache[$0] }.map { draft != $0 } ?? false
         if !restoring {
             if !didAlertSaveFailure && showsSaveFailureAlert {

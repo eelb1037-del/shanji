@@ -661,6 +661,44 @@ struct RunTests {
               && !many.hasNote(titled: "不存在的标题") && !many.hasNote(titled: ""),
               "快速跳转:同名笔记排在候选之外也判得出重复,不分大小写")
 
+        // 快速跳转候选:精确同名提到最前,不被截断;候选匹配与判重同一套 folded 语义
+        let exactFirst = many.quickMatches("目标")
+        check(exactFirst.first?.title == "目标" && exactFirst.count <= 12,
+              "快速跳转:精确同名笔记提升到候选最前")
+        try! write("İstanbul", "İstanbul\n城市", 30)
+        many.loadAll()
+        check(many.quickMatches("istanbul").contains { $0.title == "İstanbul" } && many.hasNote(titled: "istanbul"),
+              "快速跳转:候选与判重统一折叠语义(İstanbul 能跳也能判重)")
+
+        // 保存失败有独立状态:普通操作覆盖 saveStatus 不会抹掉警告,成功保存才清除
+        let failDir = dir.appendingPathComponent("savefail", isDirectory: true)
+        try! fm.createDirectory(at: failDir, withIntermediateDirectories: true)
+        let failStore = NoteStore(directory: failDir, defaults: MemoryDefaults())
+        failStore.showsSaveFailureAlert = false
+        failStore.createNote()
+        failStore.draft = "没存上的内容"
+        try! fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: failDir.path)
+        let savedReadonly = failStore.saveNow(id: failStore.selectedId!)
+        try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: failDir.path)
+        check(!savedReadonly && failStore.saveFailure?.hasPrefix("保存失败") == true && failStore.canSaveDraftCopy,
+              "保存失败:记录独立的警告状态")
+        failStore.saveStatus = "已导出 12:00"
+        check(failStore.saveFailure != nil && failStore.canSaveDraftCopy,
+              "保存失败:导出等普通状态覆盖 saveStatus 后警告仍在")
+        check(failStore.saveNow(id: failStore.selectedId!) && failStore.saveFailure == nil,
+              "保存失败:重试成功后警告清除")
+
+        // select:没有待保存改动时,同步发现当前笔记被外部删除 → 保留同步选中的笔记,不按「保存改名」处理
+        let selDir = dir.appendingPathComponent("select-sync", isDirectory: true)
+        try! fm.createDirectory(at: selDir, withIntermediateDirectories: true)
+        try! "甲\n".write(to: selDir.appendingPathComponent("甲.md"), atomically: true, encoding: .utf8)
+        try! "乙\n".write(to: selDir.appendingPathComponent("乙.md"), atomically: true, encoding: .utf8)
+        let selStore = NoteStore(directory: selDir, defaults: MemoryDefaults())
+        selStore.select("甲")
+        try! fm.removeItem(at: selDir.appendingPathComponent("甲.md"))
+        selStore.select("甲")
+        check(selStore.selectedId == "乙", "select:外部删除当前笔记后保留同步选中的笔记")
+
         // ⌘ 点击链接只打开网页、邮件和笔记目录里的附件
         func opened(_ target: String, file: String? = nil) -> String {
             openableLink(target, resolveRelative: { path in file.map { URL(fileURLWithPath: $0) } })?.absoluteString ?? "不打开"
@@ -686,6 +724,33 @@ struct RunTests {
               && linkKinds(#"[苹果](https://apple.com "他说\"好\"")"#) == ["link(https://apple.com)"]
               && titledImage == .image(alt: "图", path: ".assets/a.png"),
               "行内:带标题的链接和图片照常识别")
+        // 带标题链接必须整体匹配(范围、链接文字、隐藏标记),不能靠裸链接识别器兜底
+        let titledText = #"[苹果](https://apple.com "标题")"#
+        let titledWhole = MarkdownParser.inline(titledText).first { if case .link = $0.kind { return true } else { return false } }
+        check(titledWhole?.range == NSRange(location: 0, length: (titledText as NSString).length)
+              && titledWhole?.textRange == NSRange(location: 1, length: 2),
+              "行内:带标题链接整体匹配,链接文字范围正确(不再靠裸链接兜底)")
+        let singleQuoted = "[a](b '单引号')"
+        check(MarkdownParser.inline(singleQuoted).first?.range.length == (singleQuoted as NSString).length,
+              "行内:单引号标题整体匹配")
+        let escapedQuoted = #"[a](b "他说\"好\"")"#
+        check(MarkdownParser.inline(escapedQuoted).first?.range.length == (escapedQuoted as NSString).length,
+              "行内:转义双引号标题整体匹配")
+        check(extractTags(from: "[#笔记](https://a.com \"标题\")").isEmpty
+              && extractTags(from: "[#笔记](https://a.com)").isEmpty,
+              "标签:带标题与不带标题的链接里的井号词都不算")
+
+        // 混合围栏:``` 块里的 ~~~(及反过来)不是关闭符;关闭行不能带 info 串
+        check(extractTags(from: "```\n#代码\n~~~\n#还是代码\n```\n#正文标签\n") == ["正文标签"],
+              "围栏:``` 里的 ~~~ 不关闭代码块")
+        check(extractTags(from: "~~~\n#代码\n```\n#还是代码\n~~~\n#正文\n") == ["正文"],
+              "围栏:~~~ 里的 ``` 不关闭代码块")
+        check(extractTags(from: "```\n#代码\n```js\n#仍是代码\n```\n#正文\n") == ["正文"],
+              "围栏:带 info 的 ```js 不是关闭行")
+        check(MarkdownParser.isFenceClose("```", of: ("`", 3)) && MarkdownParser.isFenceClose("````", of: ("`", 3))
+              && !MarkdownParser.isFenceClose("```js", of: ("`", 3)) && !MarkdownParser.isFenceClose("~~~", of: ("`", 3))
+              && !MarkdownParser.isFenceClose("```", of: ("`", 4)),
+              "围栏:关闭行同字符、长度够、只跟空白")
 
         // 23) 外部原地覆盖写:目录监听收不到,靠后台定时比对修改时间和大小(2026-12)
         do {

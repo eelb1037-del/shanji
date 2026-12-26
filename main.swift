@@ -62,7 +62,9 @@ struct ShanjiApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static weak var shared: AppDelegate?
-    weak var store: NoteStore?
+    // 强引用:关窗后 SwiftUI 可能释放窗口场景里的 @StateObject,weak 会让防抖保存中的草稿
+    // 随 store 一起消失,退出时也因 store == nil 直接放行;持有它保证关窗后保存与退出 flush 都有效
+    var store: NoteStore?
     // 强引用:红绿灯「关闭窗口」时 SwiftUI 会释放窗口对象,
     // weak 变 nil 后热键与菜单栏点击会静默失效;持有它以便随时唤回
     var mainWindow: NSWindow?
@@ -676,9 +678,10 @@ struct EditorView: View {
     private var theme: EditorTheme { settings.theme }
     private var secondaryColor: Color { Color(nsColor: theme.secondary) }
 
-    /// 常驻在编辑区顶部,直到下一次状态更新。草稿没存上的提示最要紧;其次是目录读不了;最后是别的出错提示
+    /// 常驻在编辑区顶部。保存失败最要紧:它有独立状态(saveFailure),导出/备份等普通状态
+    /// 改写 saveStatus 不会把它顶掉;其次是目录读不了;最后是别的出错提示
     private var alertStatus: String? {
-        if store.canSaveDraftCopy, statusTone(store.saveStatus) == .alert { return store.saveStatus }
+        if let failure = store.saveFailure { return failure }
         return store.folderError ?? (statusTone(store.saveStatus) == .alert ? store.saveStatus : nil)
     }
     /// 横幅上给哪些按钮、能不能关:只看有没有没存上的草稿,不看文案(见 statusBannerActions)
@@ -971,13 +974,15 @@ struct EditorView: View {
 
     private func exportTXT() {
         guard let note = store.currentNote, store.isCurrentNoteEditable else { return }
+        // 面板弹起期间可能外部同步切换选中项:文件名和正文都在面板前快照,不读模态后的实时状态
+        let content = store.draft
         let panel = NSSavePanel()
         panel.nameFieldStringValue = slug(note.title) + ".txt"
         panel.allowedContentTypes = [.plainText]
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
             do {
-                try store.draft.write(to: url, atomically: true, encoding: .utf8)
+                try content.write(to: url, atomically: true, encoding: .utf8)
                 store.saveStatus = "已导出 \(clockString(Date()))"
             } catch {
                 store.saveStatus = "导出失败：\(error.localizedDescription)"
@@ -1006,6 +1011,8 @@ struct EditorView: View {
         return commands
     }
 
+    @State private var backupSeq = 0
+
     private func exportBackup() {
         let panel = NSSavePanel()
         let f = DateFormatter()
@@ -1015,8 +1022,13 @@ struct EditorView: View {
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
             guard store.flushPendingSave() else { return }
-            // 后台打包,完成后回主线程更新状态
+            // 后台打包,完成后回主线程更新状态。带任务序号与源目录:较新的备份或切换目录之后,
+            // 迟到的回调不再覆盖当前状态(比如刚发生的保存失败)
+            backupSeq += 1
+            let seq = backupSeq
+            let sourceFolder = store.folder
             store.exportBackup(to: url) { ok in
+                guard seq == backupSeq, store.folder == sourceFolder else { return }
                 store.saveStatus = ok ? "已备份 \(clockString(Date()))" : "备份失败"
             }
         }
@@ -1036,13 +1048,8 @@ struct QuickSwitcherOverlay: View {
     private var trimmed: String { keyword.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var matches: [Note] {
-        let q = trimmed.lowercased()
-        if q.isEmpty { return Array(store.notes.prefix(12)) }
-        return Array(store.notes.filter { n in
-            n.title.lowercased().contains(q)
-            || n.preview.lowercased().contains(q)
-            || n.tags.contains { $0.lowercased().contains(q) }
-        }.prefix(12))
+        // 匹配与判重都在数据层用同一套 folded/search 语义;精确同名会被提到候选最前
+        store.quickMatches(trimmed)
     }
 
     /// 关键词已经是某条笔记的标题就不再提供「新建」,免得建出「标题-2」。要在全部笔记里找:
@@ -1164,6 +1171,10 @@ struct QuickSwitcherOverlay: View {
             DispatchQueue.main.async { fieldFocused = true }
         }
         .onChange(of: keyword) { _, _ in selectedIndex = 0 }
+        // 自动保存/外部同步会让候选变少:收紧索引,避免没有高亮行、回车落到错误动作上
+        .onChange(of: totalItems) { _, n in
+            if selectedIndex >= n { selectedIndex = max(0, n - 1) }
+        }
     }
 
     private func quickRow<Content: View>(selected: Bool, @ViewBuilder content: () -> Content, action: @escaping () -> Void) -> some View {
@@ -1183,7 +1194,8 @@ struct QuickSwitcherOverlay: View {
     private func confirmSelection() {
         if matches.indices.contains(selectedIndex) {
             jumpTo(matches[selectedIndex])
-        } else if canCreateNew {
+        } else if canCreateNew, selectedIndex == matches.count {
+            // 只有「新建」行确实是当前高亮行才创建
             createAndClose()
         }
     }
@@ -1225,7 +1237,9 @@ struct AppearanceSheet: View {
     private var displayFolderPath: String {
         let path = store.folder.path
         let home = NSHomeDirectory()
-        return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
+        // 必须按路径组件边界替换:/Users/ab/Notes 不是 /Users/a 的子目录,不能显示成 ~b/Notes
+        if path == home { return "~" }
+        return path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
     }
 
     var body: some View {
@@ -1451,11 +1465,17 @@ struct HistorySheet: View {
         }
         .frame(width: 680, height: 480)
         .onAppear {
+            // 先把防抖中的保存落盘:这次保存可能刚好产生新快照,列表要包含它
+            store.flushPendingSave()
             if let id = store.selectedId {
                 noteId = id
                 entries = store.historyEntries(id: id)
                 selectedEntryId = entries.first?.id
             }
+        }
+        // 打开期间选中笔记被外部删除/同步切换:旧快照与另一篇草稿的对比没有意义,直接关掉
+        .onChange(of: store.selectedId) { _, newId in
+            if newId != noteId { dismiss() }
         }
         .confirmationDialog(
             "恢复到此版本?",

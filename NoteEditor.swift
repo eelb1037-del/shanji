@@ -95,6 +95,8 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         var style = LineStyle(range: NSRange(location: 0, length: 0))
         var inlines: [InlineStyle] = []
         var inCodeAfter = false         // 过了这一行之后是否在围栏代码块里
+        /// 过了这一行之后开着的围栏(字符+长度);nil = 不在代码块里。关闭判定要看开围栏,不能只记 Bool
+        var fenceAfter: (char: Character, count: Int)? = nil
         var revealed = false            // 块级隐藏标记当前是否显示着(光标在里面)
         var revealedInlines: [Bool] = [] // 各行内隐藏标记当前是否显示着(按行内元素独立显隐)
         var hasHidden = false
@@ -242,7 +244,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         }
         if start > 0 { lines.append(contentsOf: old.prefix(start)) }
 
-        var inCode = start > 0 ? old[start - 1].inCodeAfter : false
+        var fence = start > 0 ? old[start - 1].fenceAfter : nil
         // 这次改动之前、行首在同一位置上的那一行。改动所在的行,以及它后面跟着重排的行,按位置对回去;
         // 对不上的(粘进来的新行、并起来的行)是 nil
         func previousLine(_ i: Int) -> Line? {
@@ -253,12 +255,13 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         }
         var i = start
         while i < ranges.count {
-            var line = makeLine(ranges[i], in: s, inCode: &inCode, isTitle: title?.location == ranges[i].location,
+            var line = makeLine(ranges[i], in: s, fence: &fence, isTitle: title?.location == ranges[i].location,
                                 previous: previousLine(i), edited: edited, delta: delta)
             if i > forcedEnd {
                 let oldLoc = ranges[i].location - delta
                 if let j = index(atLocation: oldLoc, in: old), old[j].style.kind == line.style.kind,
-                   old[j].inCodeAfter == inCode, old[j].range.length == line.range.length {
+                   old[j].inCodeAfter == (fence != nil), old[j].fenceAfter?.char == fence?.char,
+                   old[j].fenceAfter?.count == fence?.count, old[j].range.length == line.range.length {
                     for k in j..<old.count {
                         var carried = old[k]
                         carried.range.location += delta
@@ -328,14 +331,27 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
     /// 行表里按位置查行(空行长度为 0,靠位置区分)
     func lineIndex(atLocation loc: Int) -> Int? { index(atLocation: loc, in: lines) }
 
-    /// 光标所在的行。落在行尾时算作刚结束的那一行(回车续行要看它)
+    /// 软折行的某个视觉 fragment 属于哪条逻辑行:fragment 起点可以在行中间,按行首查会查不到,
+    /// 折行后的代码底色、引用竖线会整段漏画
+    func lineIndex(forFragment loc: Int) -> Int? {
+        guard !lines.isEmpty else { return nil }
+        var lo = 0, hi = lines.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if lines[mid].range.location <= loc { lo = mid + 1 } else { hi = mid }
+        }
+        return lo > 0 ? lo - 1 : nil
+    }
+
+    /// 光标所在的行。落在行尾时算作刚结束的那一行(回车续行要看它);
+    /// 位置正好是某行行首时就是那一行——空行长度为 0 也一样,否则空白行上的 ⇧⌘L / 回车会作用到上一行
     func lineIndex(forCaret loc: Int) -> Int? {
         var lo = 0, hi = lines.count
         while lo < hi {
             let mid = (lo + hi) / 2
             if lines[mid].range.location < loc { lo = mid + 1 } else { hi = mid }
         }
-        if lo < lines.count, lines[lo].range.location == loc, lines[lo].range.length > 0 || loc == 0 { return lo }
+        if lo < lines.count, lines[lo].range.location == loc { return lo }
         return lo > 0 ? lo - 1 : nil
     }
 
@@ -359,7 +375,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         return (start, a.count - common, b.count - a.count)
     }
 
-    private func makeLine(_ r: NSRange, in s: NSString, inCode: inout Bool, isTitle: Bool,
+    private func makeLine(_ r: NSRange, in s: NSString, fence: inout (char: Character, count: Int)?, isTitle: Bool,
                           previous: Line?, edited: NSRange, delta: Int) -> Line {
         var line = Line(range: r)
         let text = s.substring(with: r)
@@ -378,19 +394,24 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
                 Self.shifted(seg.range, editStart: editStart, editEnd: editEnd, delta: editDelta).map { Segment(range: $0, run: seg.run, para: seg.para) }
             }
         }
-        let wasInCode = inCode
+        let wasInCode = fence != nil
         var style = MarkdownParser.line(text, isTitle: isTitle)
         style.range = NSRange(location: 0, length: r.length)
-        if wasInCode {
-            if style.kind == .codeFence { inCode = false } else {
+        if let open = fence {
+            // 关闭行要同字符、长度够、只跟空白:``` 块里的 ~~~ 不会把代码提前关掉
+            let trimmed = text.trimmingCharacters(in: .whitespaces)
+            if style.kind == .codeFence, MarkdownParser.isFenceClose(trimmed, of: open) {
+                fence = nil
+            } else {
                 style.kind = .code
                 style.hiddenMarks = []
             }
         } else if style.kind == .codeFence {
-            inCode = true
+            fence = MarkdownParser.fenceRun(text.trimmingCharacters(in: .whitespaces))
         }
         line.style = style
-        line.inCodeAfter = inCode
+        line.inCodeAfter = fence != nil
+        line.fenceAfter = fence
         line.hasHidden = !style.hiddenMarks.isEmpty
         if !wasInCode, style.kind != .codeFence {
             (line.links, line.linksPending) = resolveLinks(for: text, at: r, previous: previous, editStart: editStart, editEnd: editEnd, delta: editDelta)
@@ -883,7 +904,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         var drawnBlocks = Set<Int>()
         lm.enumerateLineFragments(forGlyphRange: glyphRange) { rect, used, _, gRange, _ in
             let chars = lm.characterRange(forGlyphRange: gRange, actualGlyphRange: nil)
-            guard let i = self.lineIndex(atLocation: chars.location) else { return }
+            guard let i = self.lineIndex(forFragment: chars.location) else { return }
             let line = self.lines[i]
             let isStart = chars.location == line.range.location
             switch line.style.kind {
@@ -960,6 +981,18 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         return lm.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
     }
 
+    /// 一行最后一个视觉 fragment 的 usedRect:末行折行时只取行首 glyph 的 fragment,底边会算短
+    private func lastUsedRect(of line: Line, lm: NSLayoutManager, in storage: NSTextStorage) -> NSRect {
+        guard storage.length > 0 else { return .zero }
+        let loc = min(line.range.location, storage.length - 1)
+        let len = min(line.range.length, storage.length - loc)
+        guard len > 0 else { return usedRect(of: line, lm: lm, in: storage) }
+        let g = lm.glyphRange(forCharacterRange: NSRange(location: loc, length: len), actualCharacterRange: nil)
+        var last = NSRect.zero
+        lm.enumerateLineFragments(forGlyphRange: g) { _, used, _, _, _ in last = used }
+        return last == .zero ? usedRect(of: line, lm: lm, in: storage) : last
+    }
+
     private func codeBlockStart(_ i: Int) -> Int {
         var k = i
         if lines[k].style.kind == .codeFence, k > 0, lines[k - 1].style.kind == .code { k -= 1 }   // 闭合围栏:先退进代码行
@@ -980,7 +1013,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         guard let storage else { return }
         let first = lines[block.lowerBound], last = lines[block.upperBound]
         let topRect = usedRect(of: first, lm: lm, in: storage)
-        let bottomRect = usedRect(of: last, lm: lm, in: storage)
+        let bottomRect = lastUsedRect(of: last, lm: lm, in: storage)
         // 翻转坐标(y 向下):minY 是顶边,maxY 是底边
         let topY: CGFloat
         if first.style.kind == .codeFence && !first.revealed, block.lowerBound < block.upperBound {
@@ -993,7 +1026,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         let bottomY: CGFloat
         if last.style.kind == .codeFence && !last.revealed, block.upperBound > block.lowerBound {
             let lastCodeIdx = block.upperBound - 1
-            let lastCode = usedRect(of: lines[lastCodeIdx], lm: lm, in: storage)
+            let lastCode = lastUsedRect(of: lines[lastCodeIdx], lm: lm, in: storage)
             let codeBottom = lastCode.maxY - (lastCodeIdx < lines.count - 1 ? trailingGap : 0)
             bottomY = codeBottom + 8
         } else {
@@ -1261,10 +1294,19 @@ final class NoteTextView: NSTextView {
                 setSelectedRange(NSRange(location: max(line.range.location, sel.location - removeRange.length), length: 0))
             }
         default:
-            let insertAt = line.range.location + (style.leading as NSString).length
+            let leadingLen = (style.leading as NSString).length
+            let insertAt = line.range.location + leadingLen
             let prefix = "- [ ] "
-            insertText(prefix, replacementRange: NSRange(location: insertAt, length: 0))
-            setSelectedRange(NSRange(location: sel.location + (prefix as NSString).length, length: sel.length))
+            if let prefixEnd = style.hangIndentAt, prefixEnd > leadingLen {
+                // 已有列表/引用前缀:换成待办前缀,而不是叠成「- [ ] - 事项」
+                let replaceRange = NSRange(location: insertAt, length: prefixEnd - leadingLen)
+                insertText(prefix, replacementRange: replaceRange)
+                let delta = (prefix as NSString).length - replaceRange.length
+                setSelectedRange(NSRange(location: max(insertAt, sel.location + delta), length: sel.length))
+            } else {
+                insertText(prefix, replacementRange: NSRange(location: insertAt, length: 0))
+                setSelectedRange(NSRange(location: sel.location + (prefix as NSString).length, length: sel.length))
+            }
         }
     }
 

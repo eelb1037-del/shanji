@@ -81,10 +81,11 @@ enum MarkdownParser {
     private static let bullet = try! NSRegularExpression(pattern: #"^[-*+][ \t]+"#)
     private static let numbered = try! NSRegularExpression(pattern: #"^(\d{1,3})([.)])[ \t]+"#)
     private static let quote = try! NSRegularExpression(pattern: #"^>[ \t]?"#)
-    private static let imageLine = try! NSRegularExpression(pattern: #"^!\[([^\[\]\n]*)\]\(([^()\s]+)(?:[ \t]+"[^"\n]*")?\)[ \t]*$"#)
+    private static let imageLine = try! NSRegularExpression(pattern: #"^!\[([^\[\]\n]*)\]\(([^()\s]+)(?:[ \t]+(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'))?\)[ \t]*$"#)
 
     private static let codeSpan = try! NSRegularExpression(pattern: #"(?<!`)`[^`\n]+`(?!`)"#)
-    private static let link = try! NSRegularExpression(pattern: #"(?<!\\)\[([^\[\]\n]*)\]\(([^()\s]+)(?:[ \t]+""[^""\n]*"")?\)"#)
+    // 地址后可带标题:双引号或单引号,支持反斜杠转义(旧写法 """" 要求连续两个双引号,带标题的链接整条匹配不上)
+    private static let link = try! NSRegularExpression(pattern: #"(?<!\\)\[([^\[\]\n]*)\]\(([^()\s]+)(?:[ \t]+(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'))?\)"#)
     // 边界只排除 ASCII 字母数字:「中文**加粗**中文」是合法写法(汉字之间没有空格),
     // 而 a*b*c、2*3*4、snake_case 这类拉丁/数字内部的星号下划线不算强调
     private static let bold = try! NSRegularExpression(pattern: #"(?<![*A-Za-z0-9_])(\*\*|__)(?=\S)[^\n]+?(?<=\S)\1(?![*A-Za-z0-9_])"#)
@@ -100,6 +101,48 @@ enum MarkdownParser {
 
     static func isFence(_ trimmed: String) -> Bool {
         trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~")
+    }
+
+    /// 行首的围栏字符与长度(去首尾空白后至少三个 ` 或 ~);不是围栏行返回 nil。编辑器用 String 版
+    static func fenceRun(_ trimmed: String) -> (char: Character, count: Int)? {
+        guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
+        let run = trimmed.prefix { $0 == first }.count
+        return run >= 3 ? (first, run) : nil
+    }
+
+    /// 这一行是否关闭指定围栏:同字符、长度不短于开围栏,后面只能跟空白(```foo 不是关闭符)。
+    /// 编辑器与数据层共用,否则 ``` 块里的 ~~~ 会把代码提前关掉
+    static func isFenceClose(_ trimmed: String, of run: (char: Character, count: Int)) -> Bool {
+        guard let close = fenceRun(trimmed), close.char == run.char, close.count >= run.count else { return false }
+        return trimmed.dropFirst(close.count).allSatisfy { $0 == " " || $0 == "\t" }
+    }
+
+    /// 行范围里的围栏字符与长度(前面只许空白)。不生成子串,数据层逐行扫全文用
+    static func fenceRun(in s: NSString, _ r: NSRange) -> (char: unichar, count: Int)? {
+        var i = r.location
+        let end = NSMaxRange(r)
+        while i < end, let scalar = UnicodeScalar(s.character(at: i)), CharacterSet.whitespaces.contains(scalar) { i += 1 }
+        guard i < end else { return nil }
+        let ch = s.character(at: i)
+        guard ch == 0x60 || ch == 0x7E else { return nil }
+        var j = i
+        while j < end, s.character(at: j) == ch { j += 1 }
+        let count = j - i
+        return count >= 3 ? (ch, count) : nil
+    }
+
+    /// NSString 版关闭判定,与 String 版 isFenceClose 同规则
+    static func isFenceClose(in s: NSString, _ r: NSRange, open: (char: unichar, count: Int)) -> Bool {
+        guard let close = fenceRun(in: s, r), close.char == open.char, close.count >= open.count else { return false }
+        var i = r.location
+        let end = NSMaxRange(r)
+        while i < end, let scalar = UnicodeScalar(s.character(at: i)), CharacterSet.whitespaces.contains(scalar) { i += 1 }
+        i += close.count
+        while i < end {
+            guard let scalar = UnicodeScalar(s.character(at: i)), CharacterSet.whitespaces.contains(scalar) else { return false }
+            i += 1
+        }
+        return true
     }
 
     /// 全文的行范围(不含换行符);空文本返回空数组
@@ -135,27 +178,30 @@ enum MarkdownParser {
     /// 围栏代码块内部的行(不含围栏行本身),连续的行合并成一个范围
     static func codeBlocks(in s: NSString) -> [NSRange] {
         var result: [NSRange] = []
-        var open: Int?
+        var open: (char: unichar, count: Int)?
+        var openStart = 0
         var start = 0
         while start < s.length {
             let full = s.lineRange(for: NSRange(location: start, length: 0))
             start = NSMaxRange(full)
             let r = contentRange(s, full)
-            let t = s.substring(with: r).trimmingCharacters(in: .whitespaces)
-            guard isFence(t) else { continue }
             if let o = open {
-                var end = r.location
-                while end > o, s.character(at: end - 1) == 10 || s.character(at: end - 1) == 13 { end -= 1 }
-                if end > o { result.append(NSRange(location: o, length: end - o)) }
-                open = nil
-            } else {
-                open = start
+                // 只有真正的关闭行(同字符、长度够、只跟空白)才结束代码块
+                if isFenceClose(in: s, r, open: o) {
+                    var end = r.location
+                    while end > openStart, s.character(at: end - 1) == 10 || s.character(at: end - 1) == 13 { end -= 1 }
+                    if end > openStart { result.append(NSRange(location: openStart, length: end - openStart)) }
+                    open = nil
+                }
+            } else if let run = fenceRun(in: s, r) {
+                open = run
+                openStart = start
             }
         }
-        if let o = open {
+        if open != nil {
             var end = s.length
-            while end > o, s.character(at: end - 1) == 10 || s.character(at: end - 1) == 13 { end -= 1 }
-            if end > o { result.append(NSRange(location: o, length: end - o)) }
+            while end > openStart, s.character(at: end - 1) == 10 || s.character(at: end - 1) == 13 { end -= 1 }
+            if end > openStart { result.append(NSRange(location: openStart, length: end - openStart)) }
         }
         return result
     }
@@ -182,27 +228,19 @@ enum MarkdownParser {
         guard s.length > 0 else { return text }
         var chars = [unichar](repeating: 0, count: s.length)
         s.getCharacters(&chars, range: NSRange(location: 0, length: s.length))
-        // 与 codeBlocks(in:) 同一套走法:遇到围栏行就开 / 关,开着的里面的行都遮掉。只看每行开头几个字符,不在行上生成子串
-        var open = false
+        // 与 codeBlocks(in:) 同一套状态机:记录开围栏的字符和长度,只有真正的关闭行才结束遮罩。
+        // 只看每行开头几个字符,不在行上生成子串
+        var open: (char: unichar, count: Int)?
         for r in lineRanges(in: s) {
-            if isFenceLine(s, r) {
-                open.toggle()
+            if let o = open {
                 for i in r.location..<NSMaxRange(r) { chars[i] = 32 }
-            } else if open {
+                if isFenceClose(in: s, r, open: o) { open = nil }
+            } else if let run = fenceRun(in: s, r) {
+                open = run
                 for i in r.location..<NSMaxRange(r) { chars[i] = 32 }
             }
         }
         return String(decoding: chars, as: UTF16.self)
-    }
-
-    /// 这一行(去了首尾空白之后)是不是围栏行,与 isFence(_) 同一个判断
-    private static func isFenceLine(_ s: NSString, _ r: NSRange) -> Bool {
-        var i = r.location
-        let end = NSMaxRange(r)
-        while i < end, let scalar = UnicodeScalar(s.character(at: i)), CharacterSet.whitespaces.contains(scalar) { i += 1 }
-        guard i + 3 <= end else { return false }
-        let a = s.character(at: i), b = s.character(at: i + 1), c = s.character(at: i + 2)
-        return (a == 0x60 && b == 0x60 && c == 0x60) || (a == 0x7E && b == 0x7E && c == 0x7E)
     }
 
     /// 正文里的标签(去重,保持出现顺序),和 inline() 认定的一样:行内代码、Markdown 链接里的井号词不算。
