@@ -95,11 +95,17 @@ open build/闪记.app
 ## 发版
 
 ```bash
-./release.sh vX.Y.Z   # 测试 → 构建 → zip → tag → push → GitHub Release(挂 .app)
+./release.sh vX.Y.Z   # 同步源码版本号 → 测试 → 构建 → zip → tag → push → GitHub Release(挂 zip)
 ```
 
-说明:GitHub 自动生成的更新说明(`--generate-notes`)只列 PR,不列普通提交,发版后要到 Releases 里手动补一段功能摘要;
-zip 命名 `Shanji-vX.Y.Z-macOS.zip`;版本号和构建号只写进打包产物,源码 `Info.plist` 的版本号记得在发版时一并改掉。
+说明:
+
+- 版本号由脚本写进源码 `Info.plist` 并单独提交一次(`build: 源码 Info.plist 版本号同步为 X.Y.Z`),标签就打在这个提交上,不用再手改
+- 中途失败(断网、`gh` 报错)直接重跑同一条命令:已经做完的步骤(版本号提交、标签、推送)会跳过;Release 建了但没传上附件就补传;已经发好的不再动,不会覆盖后来在网页上手改的说明
+- 更新说明默认按上一个标签以来的提交生成,末尾带完整变更的对比链接(`--generate-notes` 只列 PR,这个仓库没有 PR)。想自己写就 `RELEASE_NOTES=说明.md ./release.sh vX.Y.Z`
+- 构建号是提交数(`git rev-list --count HEAD`),只写进打包产物,源码里的 `CFBundleVersion` 保持 1
+- 改过打包产物的 plist 之后重新签名,签完校验一遍(`codesign --verify --deep --strict`),不过就停在这里,不会打出 zip
+- zip 命名 `Shanji-vX.Y.Z-macOS.zip`
 
 ## 图标(双状态)
 

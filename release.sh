@@ -1,25 +1,59 @@
 #!/bin/bash
-# release.sh — 一条命令发版:测试 → 构建 → zip → tag → 推送 → GitHub Release(挂 .app)
+# release.sh — 一条命令发版:同步源码版本号 → 测试 → 构建 → zip → tag → 推送 → GitHub Release(挂 zip)
 # 用法: ./release.sh vX.Y.Z
+#       RELEASE_NOTES=说明.md ./release.sh vX.Y.Z   用自己写好的更新说明(默认按上一个标签以来的提交生成)
+#
+# 中途失败(断网、gh 报错)直接重跑同一条命令:已经做完的步骤(版本号提交、标签、推送)会跳过,
+# Release 建了但没传上附件就补传;已经发好的不再动
 set -euo pipefail
-cd "$(dirname "$0")"
 
 VER="${1:-}"
 if ! [[ "$VER" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "用法: ./release.sh vX.Y.Z"
   exit 1
 fi
+NUM="${VER#v}"
+# 自己写的更新说明按调用时所在的目录找(下面会 cd 进仓库目录)
+NOTES_SRC="${RELEASE_NOTES:-}"
+if [ -n "$NOTES_SRC" ] && [ "$NOTES_SRC" != "/*" ]; then
+  NOTES_SRC="$PWD/$NOTES_SRC"
+fi
+cd "$(dirname "$0")"
 
-# ---------- 前置检查 ----------
+APP="build/闪记.app"
+PLIST="$APP/Contents/Info.plist"
+PB=/usr/libexec/PlistBuddy
+
+# ---------- 前置检查(都在动手之前:这时候拒绝,什么都没改) ----------
 command -v gh >/dev/null || { echo "❌ 需要 gh CLI"; exit 1; }
-git fetch --tags --quiet
-if git rev-parse -q --verify "refs/tags/$VER" >/dev/null 2>&1; then
-  echo "❌ 标签 $VER 已存在,换一个版本号"
+if [ -n "$NOTES_SRC" ] && [ ! -f "$NOTES_SRC" ]; then
+  echo "❌ RELEASE_NOTES 指的文件不存在:$NOTES_SRC"
   exit 1
 fi
+git fetch --tags --quiet
 if [ -n "$(git status --porcelain)" ]; then
   echo "❌ 有未提交的改动,先 commit 再发版"
   exit 1
+fi
+# 重跑时标签可能已经打了一半:本地或远端的标签只要存在,就必须指向当前提交,否则打出来的包和标签对不上
+HEAD_COMMIT=$(git rev-parse HEAD)
+TAG_COMMIT=$(git rev-parse -q --verify "refs/tags/$VER^{commit}" 2>/dev/null || true)
+REMOTE_TAG_COMMIT=$(git rev-parse -q --verify "refs/remotes/origin/$VER^{commit}" 2>/dev/null || true)
+for c in "$TAG_COMMIT" "$REMOTE_TAG_COMMIT"; do
+  if [ -n "$c" ] && [ "$c" != "$HEAD_COMMIT" ]; then
+    echo "❌ 标签 $VER 已经存在,指向的是另一个提交($(git log -1 --format='%h %s' "$c"))。换一个版本号,或者先回到那个提交"
+    exit 1
+  fi
+done
+SRC_VER=$("$PB" -c 'Print :CFBundleShortVersionString' Info.plist)
+if [ "$SRC_VER" != "$NUM" ]; then
+  if [ -n "$TAG_COMMIT$REMOTE_TAG_COMMIT" ]; then
+    echo "❌ 标签 $VER 已经指向当前提交,但源码里的版本号是 $SRC_VER:这个标签不是发 $NUM 用的"
+    exit 1
+  fi
+  "$PB" -c "Set :CFBundleShortVersionString $NUM" Info.plist
+  git commit --quiet -m "build: 源码 Info.plist 版本号同步为 $NUM" -- Info.plist
+  echo "已提交版本号:$SRC_VER → $NUM"
 fi
 
 echo "▶ 1/5 逻辑测试"
@@ -27,15 +61,17 @@ echo "▶ 1/5 逻辑测试"
 
 echo "▶ 2/5 构建 .app"
 ./build.sh
-
-# 版本号与构建号写入打包产物的 Info.plist(不碰源文件,工作树保持干净)
-APP="build/闪记.app"
-PLIST="$APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VER#v}" "$PLIST"
+BUILT_VER=$("$PB" -c 'Print :CFBundleShortVersionString' "$PLIST")
+if [ "$BUILT_VER" != "$NUM" ]; then
+  echo "❌ 打包产物的版本号是 $BUILT_VER,不是 $NUM"
+  exit 1
+fi
+# 构建号(提交数)只写进打包产物,源码里的 CFBundleVersion 保持 1,工作树保持干净
 BUILD_NUM=$(git rev-list --count HEAD)
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUM" "$PLIST"
-# plist 变更后需重新签名
+"$PB" -c "Set :CFBundleVersion $BUILD_NUM" "$PLIST"
+# plist 变更后需重新签名(与 build.sh 相同的 designated requirement),签完校验一遍
 codesign --force --sign - --requirements '=designated => identifier "com.shanji.app"' "$APP"
+codesign --verify --deep --strict "$APP"
 
 echo "▶ 3/5 打包 zip"
 ZIP="build/Shanji-${VER}-macOS.zip"
@@ -43,16 +79,53 @@ rm -f "$ZIP"
 (cd build && zip -qry "$(basename "$ZIP")" 闪记.app)
 
 echo "▶ 4/5 打标签并推送"
-git tag "$VER"
+if [ -z "$TAG_COMMIT" ]; then
+  git tag "$VER"
+fi
 git push origin HEAD
-git push origin "$VER"
+if [ -z "$REMOTE_TAG_COMMIT" ]; then
+  git push origin "$VER"
+fi
 
-echo "▶ 5/5 创建 GitHub Release(自动生成更新说明)"
-# tag 已在远端时(上一次 gh 失败重试)不再报错
-gh release create "$VER" "$ZIP" \
-  --title "闪记 $VER" \
-  --generate-notes \
-  --verify-tag \
-  --latest
+echo "▶ 5/5 GitHub Release"
+NOTES=$(mktemp)
+trap 'rm -f "$NOTES"' EXIT
+if [ -n "$NOTES_SRC" ]; then
+  cp "$NOTES_SRC" "$NOTES"
+else
+  # 只列提交,不列 PR(--generate-notes 只列 PR,这个仓库没有 PR)。版本号提交不算用户可见的变更
+  PREV=$(git tag --list 'v*' --sort=-v:refname | grep -vx "$VER" | head -1 || true)
+  REPO_SLUG=$(git remote get-url origin | sed -E 's#^(https?://|git@)[^:/]+[:/]##; s#\.git$##')
+  if [ -n "$PREV" ]; then
+    COUNT=$(git log --no-merges --invert-grep --grep='源码 Info.plist 版本号同步' --format='%h' "$PREV..HEAD" | wc -l | tr -d ' ')
+    {
+      echo "自 $PREV 以来的 $COUNT 个提交:"
+      echo
+      git log --no-merges --invert-grep --grep='源码 Info.plist 版本号同步' --format='- %s' "$PREV..HEAD"
+      echo
+      echo "**完整变更**:https://github.com/$REPO_SLUG/compare/$PREV...$VER"
+    } > "$NOTES"
+  else
+    echo "首个版本。" > "$NOTES"
+    git log --no-merges --invert-grep --grep='源码 Info.plist 版本号同步' --format='- %s' >> "$NOTES"
+  fi
+fi
+ZIP_NAME=$(basename "$ZIP")
+if gh release view "$VER" >/dev/null 2>&1; then
+  if gh release view "$VER" --json assets --jq '.assets[].name' | grep -qx "$ZIP_NAME"; then
+    # 已经发好了。不再上传、不改说明:说明可能在网页上手改过
+    echo "Release $VER 已经带着 $ZIP_NAME,不用再传"
+  else
+    gh release upload "$VER" "$ZIP" --clobber
+    gh release edit "$VER" --notes-file "$NOTES"
+    echo "Release 之前没传上附件:已补传,并更新说明"
+  fi
+else
+  gh release create "$VER" "$ZIP" \
+    --title "闪记 $VER" \
+    --notes-file "$NOTES" \
+    --verify-tag \
+    --latest
+fi
 
 echo "✅ 发版完成:$(gh release view "$VER" --json url --jq .url)"
