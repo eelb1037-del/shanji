@@ -841,7 +841,7 @@ struct EditorView: View {
                     .overlay(TopBandClickCatcher(toolTip: "再试一次保存") { store.flushPendingSave() })
             }
             if alertIsDismissible {
-                Button { store.saveStatus = "" } label: {
+                Button { store.dismissStatusAlert() } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(secondaryColor)
@@ -849,7 +849,7 @@ struct EditorView: View {
                 }
                 .buttonStyle(.plain)
                 .help("知道了")
-                .overlay(TopBandClickCatcher(toolTip: "知道了") { store.saveStatus = "" })
+                .overlay(TopBandClickCatcher(toolTip: "知道了") { store.dismissStatusAlert() })
             }
         }
         .font(.system(size: 12, weight: .medium))

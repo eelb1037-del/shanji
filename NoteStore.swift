@@ -1077,6 +1077,14 @@ final class NoteStore: ObservableObject {
         return true
     }
 
+    /// 横幅上的「知道了」:没有没存上的草稿时才清得掉保存/恢复失败的警告。
+    /// 有草稿时横幅不让关(见 statusBannerActions),这里也不清,免得警告被别的入口顺手抹掉
+    func dismissStatusAlert() {
+        guard !canSaveDraftCopy else { return }
+        saveFailure = nil
+        saveStatus = ""
+    }
+
     private func reportSaveFailure(_ reason: String, restoring: Bool) -> Bool {
         let action = restoring ? "恢复" : "保存"
         saveStatus = "\(action)失败：\(reason)"

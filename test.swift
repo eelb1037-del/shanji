@@ -688,6 +688,36 @@ struct RunTests {
         check(failStore.saveNow(id: failStore.selectedId!) && failStore.saveFailure == nil,
               "保存失败:重试成功后警告清除")
 
+        // 恢复历史版本失败(目录只读):这时没有未保存的草稿,横幅带「×」,点下去警告要跟着消失。
+        // saveFailure 是独立状态,「×」只清 saveStatus 的话关不掉
+        let restoreDir = dir.appendingPathComponent("restorefail", isDirectory: true)
+        try! fm.createDirectory(at: restoreDir, withIntermediateDirectories: true)
+        let restoreStore = NoteStore(directory: restoreDir, defaults: MemoryDefaults())
+        restoreStore.showsSaveFailureAlert = false
+        restoreStore.createNote()
+        check(restoreStore.flushPendingSave(), "恢复失败:准备工作")
+        let restoreId = restoreStore.selectedId!
+        try! fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: restoreDir.path)
+        let restoreResult = restoreStore.restore(HistoryEntry(id: "20000101000000", date: Date(), content: "要恢复成的版本"),
+                                                 noteId: restoreId)
+        try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: restoreDir.path)
+        check(!restoreResult && (restoreStore.saveFailure?.hasPrefix("恢复失败") == true) && !restoreStore.canSaveDraftCopy,
+              "恢复失败:没有未保存的草稿时记下警告,横幅可以关")
+        restoreStore.dismissStatusAlert()
+        check(restoreStore.saveFailure == nil && restoreStore.saveStatus == "", "恢复失败:点「×」之后警告清除")
+        // 有没存上的草稿时:警告不能被这个入口清掉(横幅本来也不给「×」)
+        let keepDir = dir.appendingPathComponent("keepalert", isDirectory: true)
+        try! fm.createDirectory(at: keepDir, withIntermediateDirectories: true)
+        let keepStore = NoteStore(directory: keepDir, defaults: MemoryDefaults())
+        keepStore.showsSaveFailureAlert = false
+        keepStore.createNote()
+        keepStore.draft = "没存上的内容"
+        try! fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: keepDir.path)
+        _ = keepStore.saveNow(id: keepStore.selectedId!)
+        try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: keepDir.path)
+        keepStore.dismissStatusAlert()
+        check(keepStore.saveFailure != nil && keepStore.canSaveDraftCopy, "保存失败:有没存上的草稿时,「知道了」不清警告")
+
         // select:没有待保存改动时,同步发现当前笔记被外部删除 → 保留同步选中的笔记,不按「保存改名」处理
         let selDir = dir.appendingPathComponent("select-sync", isDirectory: true)
         try! fm.createDirectory(at: selDir, withIntermediateDirectories: true)
