@@ -1369,7 +1369,8 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
     private var focusBinding: Binding<Bool> = .constant(false)
     private var replacingText = false
     private var pendingSelection = NSRange(location: 0, length: 0)
-    private var revealScheduled = false
+    /// 测试要读它:等延后的显隐更新真的做完再比对(见 test.swift 的 settle)
+    var revealScheduled = false
 
     init(settings: EditorSettings) {
         self.settings = settings

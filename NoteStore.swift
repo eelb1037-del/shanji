@@ -407,6 +407,9 @@ final class NoteStore: ObservableObject {
         let target = folder
         let known = knownFileMeta()
         let result = await Task.detached(priority: .utility) { Self.diskDiffers(folder: target, known: known) }.value
+        // 读完盘再看一眼:等结果期间切到了后台(定时比对已经停掉),这次结果就不应用了。
+        // 切回前台时会先整体同步一次,不会漏掉改动
+        guard !Task.isCancelled else { return }
         guard let differs = result else {
             if pollSawReadableFolder {
                 pollSawReadableFolder = false

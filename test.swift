@@ -789,10 +789,17 @@ struct RunTests {
             let aURL = pollDir.appendingPathComponent("甲.md"), bURL = pollDir.appendingPathComponent("乙.md")
             try! "甲的标题\n正文".write(to: aURL, atomically: true, encoding: .utf8)
             try! "乙的标题\n正文".write(to: bURL, atomically: true, encoding: .utf8)
-            let poll = NoteStore(directory: pollDir, defaults: MemoryDefaults())
-            poll.showsSaveFailureAlert = false
-            poll.changePollInterval = 0.05
+            // 纯比对函数的检查另用一个实例:新建、删除文件会触动目录监听,它 250ms 后会排一次同步。
+            // 下面测定时同步的实例要在这之后创建——到「停掉之后不再同步」那条检查为止,它的目录里
+            // 只有原地覆盖写(目录监听收不到),那条检查才不依赖时序
+            let probe = NoteStore(directory: pollDir, defaults: MemoryDefaults())
             func settle(_ seconds: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+            /// 等到条件成立(最多 limit 秒)再往下走。定时同步靠的是真实计时:只等固定时间的话,机器一慢
+            /// (高负载、CI)要等的事还没发生就开查,偶发失败;等条件的话慢机器多等一会儿,结论不变
+            func waitUntil(_ limit: TimeInterval, _ cond: () -> Bool) {
+                let deadline = Date().addingTimeInterval(limit)
+                while !cond() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            }
             // 原地覆盖写:同一个文件、不走临时文件,目录监听收不到。修改时间拨到 5 秒后,不依赖时间戳精度
             func overwriteInPlace(_ url: URL, _ text: String) {
                 let handle = try! FileHandle(forWritingTo: url)
@@ -801,13 +808,11 @@ struct RunTests {
                 try? handle.close()
                 try! fm.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: url.path)
             }
-            let title = { (id: String) in poll.notes.first { $0.id == id }?.title }
-            _ = poll.select("甲")
 
-            let known = poll.knownFileMeta()
+            let known = probe.knownFileMeta()
             check(known.count == 2 && NoteStore.diskDiffers(folder: pollDir, known: known) == false,
                   "定时比对:磁盘和上次读到的一样时不动")
-            overwriteInPlace(bURL, "外部改过\n正文")
+            overwriteInPlace(bURL, "探针改的\n正文")
             check(NoteStore.diskDiffers(folder: pollDir, known: known) == true, "定时比对:原地覆盖写能发现")
             let cURL = pollDir.appendingPathComponent("丙.md")
             try! "新增".write(to: cURL, atomically: true, encoding: .utf8)
@@ -818,46 +823,56 @@ struct RunTests {
             try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: pollDir.path)
             check(unreadable == nil, "定时比对:目录读不出来返回 nil,不和「没有变化」混为一谈")
 
+            let poll = NoteStore(directory: pollDir, defaults: MemoryDefaults())
+            poll.showsSaveFailureAlert = false
+            poll.changePollInterval = 0.05
+            let title = { (id: String) in poll.notes.first { $0.id == id }?.title }
+            _ = poll.select("甲")
+            overwriteInPlace(bURL, "外部改过\n正文")   // 开着定时比对之前先改掉,看它开起来之后能不能发现
+
             poll.startChangePolling()
             poll.startChangePolling()   // 重复调用不会起第二个
-            settle(0.25)
+            waitUntil(5) { title("乙") == "外部改过" }
             check(title("乙") == "外部改过" && poll.selectedId == "甲" && poll.draft == "甲的标题\n正文",
                   "定时同步:非当前笔记被原地覆盖写,几秒内刷进列表,当前笔记不受影响")
             overwriteInPlace(aURL, "甲被外部改了\n正文")
-            settle(0.3)
+            waitUntil(5) { poll.draft == "甲被外部改了\n正文" }
             check(poll.draft == "甲被外部改了\n正文" && title("甲") == "甲被外部改了"
                   && poll.saveStatus.hasPrefix("已同步外部修改"),
                   "定时同步:当前笔记被原地覆盖写、本地没有未保存的改动时,编辑区跟着更新")
             poll.draft = "本地正在写的草稿"
             overwriteInPlace(aURL, "甲又被外部改了\n正文")
-            settle(0.3)
+            settle(0.3)   // 这一条查的是「不该发生」:给定时比对留出几轮的时间,等不到也不算失败
             check(poll.draft == "本地正在写的草稿"
                   && (try? String(contentsOf: aURL, encoding: .utf8)) == "甲又被外部改了\n正文"
                   && !poll.flushPendingSave() && poll.canSaveDraftCopy,
                   "定时同步:本地有未保存的改动时不覆盖草稿,保存时照常拦住冲突")
+
+            // 停掉(切到后台)之后不再同步。放在自己保存之前查:新建笔记、保存都会触动目录监听,
+            // 它随后排的那次同步只能靠时间去等,会混进这条检查里。
+            // 停掉那一刻还在读盘的比对不会再应用结果(实现里读完盘会再看一眼是否已停)
+            poll.stopChangePolling()
+            overwriteInPlace(bURL, "停掉之后改的\n正文")
+            settle(0.4)   // 查的是「不该发生」:给定时比对留出几轮的时间,等不到也不算失败
+            check(title("乙") == "外部改过", "定时同步:停掉(切到后台)之后不再同步")
+
+            poll.startChangePolling()
+            waitUntil(5) { title("乙") == "停掉之后改的" }
             poll.saveDraftCopy()
             _ = poll.select("甲")
             poll.draft = "自己改的\n正文"
             poll.scheduleSave()
-            settle(0.7)
+            waitUntil(5) { (try? String(contentsOf: aURL, encoding: .utf8)) == "自己改的\n正文" }
             check((try? String(contentsOf: aURL, encoding: .utf8)) == "自己改的\n正文"
                   && NoteStore.diskDiffers(folder: pollDir, known: poll.knownFileMeta()) == false,
                   "定时比对:自己保存之后不把自己的写入当成外部修改(否则每 3 秒白同步一次)")
 
-            poll.stopChangePolling()
-            settle(0.3)   // 停之前已经在路上的那一次比对让它跑完
-            overwriteInPlace(bURL, "停掉之后改的\n正文")
-            settle(0.4)
-            check(title("乙") == "外部改过", "定时同步:停掉(切到后台)之后不再同步")
-
-            poll.startChangePolling()
-            settle(0.25)
             let countBeforeLock = poll.notes.count
             try! fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: pollDir.path)
-            settle(0.3)
+            waitUntil(5) { poll.folderError != nil }
             let errorWhileLocked = poll.folderError
             try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: pollDir.path)
-            settle(0.3)
+            waitUntil(5) { poll.folderError == nil }
             check((errorWhileLocked ?? "").hasPrefix("读取笔记目录失败") && poll.notes.count == countBeforeLock
                   && poll.folderError == nil,
                   "定时同步:目录中途读不了时说明原因、列表不清空,恢复后提示消失")
@@ -873,7 +888,7 @@ struct RunTests {
             try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: blindPollDir.path)
             blindPoll.changePollInterval = 0.05
             blindPoll.startChangePolling()
-            settle(0.3)
+            waitUntil(5) { blindPoll.notes.map(\.id) == ["迟到"] }
             check(blindPollError != nil && blindPoll.notes.map(\.id) == ["迟到"] && blindPoll.selectedId == "迟到"
                   && blindPoll.draft == "迟到的笔记\n正文" && blindPoll.folderError == nil,
                   "定时同步:启动时目录读不了、列表是空的,目录恢复后整体重读并选中第一篇")
@@ -913,8 +928,13 @@ struct RunTests {
         let tv = c.textView, lm = tv.layoutManager!, tc = tv.textContainer!, st = tv.textStorage!
         let enter = key(36, "\r", win: win.windowNumber)
         let down = key(125, "\u{F701}", win: win.windowNumber), up = key(126, "\u{F700}", win: win.windowNumber)
-        /// 显隐更新是延后到本轮事件之后的:等它落地
-        func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+        /// 显隐更新是延后到本轮事件之后的:等它落地。等到它真的做完,而不是只等固定的 20ms——
+        /// 机器一慢(高负载、CI)更新还没落地就开比,属性和整篇重排对不上,偶发失败
+        func settle() {
+            let deadline = Date().addingTimeInterval(5)
+            while c.revealScheduled, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+        }
         func load(_ s: String, caret: Int? = nil) {
             box.text = s
             c.update(text: text, isFocused: focus, isEnabled: true, placeholder: "")
