@@ -537,7 +537,8 @@ struct SidebarView: View {
             .overlay {
                 // 列表里还有(读不了目录之前留下的)笔记时不盖住它:那种情况下原因和「重新读取」在编辑区顶部的横幅里
                 if visible.isEmpty, store.folderError != nil {
-                    Text("无法读取笔记目录\n切回本应用时会自动重试,也可以在编辑区顶部点「重新读取」")
+                    // 断行写死:让系统自己折的话,「顶部」会被拆到两行(「…编辑区顶」/「部点…」)
+                    Text("无法读取笔记目录\n切回本应用时会自动重试\n也可以在编辑区顶部点「重新读取」")
                         .font(.system(size: 12))
                         .multilineTextAlignment(.center)
                         .lineSpacing(4)
