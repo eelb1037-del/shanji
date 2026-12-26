@@ -9,6 +9,15 @@ import SwiftUI
 struct RunTests {
     @MainActor
     static func main() {
+        let fm = FileManager.default
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("shanji-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: dir) }
+        // 失败时直接 exit,不走 defer:退出前自己把测试目录清掉,别在临时目录里留一个 shanji-test-*
+        func failExit() -> Never {
+            try? fm.removeItem(at: dir)
+            exit(1)
+        }
         var passed = 0
         var failures: [String] = []
         func log(_ message: String) {
@@ -26,17 +35,13 @@ struct RunTests {
         func require<T>(_ value: T?, _ description: String) -> T {
             guard let value else {
                 log("  ❌ 后续测试缺少 \(description)")
-                exit(1)
+                failExit()
             }
             return value
         }
 
         log("运行闪记逻辑测试…")
-        let fm = FileManager.default
-        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("shanji-test-\(UUID().uuidString)", isDirectory: true)
         let defaults = MemoryDefaults()
-        defer { try? fm.removeItem(at: dir) }
 
         // 1) 纯文本工具
         check(extractTags(from: "记录 #工作 与 #生活,再来一个 #工作,以及 #todo-2") == ["工作", "生活", "todo-2"],
@@ -785,7 +790,7 @@ struct RunTests {
         } else {
             print("❌ \(failures.count) 项失败:")
             for f in failures { print("   - \(f)") }
-            exit(1)
+            failExit()
         }
     }
 
