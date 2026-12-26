@@ -381,9 +381,15 @@ struct ContentView: View {
             if phase == .active {
                 // 切回前台:吸收外部编辑器对当前笔记的修改
                 store.syncExternalEdits()
+                store.startChangePolling()
             } else {
+                store.stopChangePolling()
                 store.flushPendingSave()
             }
+        }
+        .onAppear {
+            // 启动时场景本来就是 active 的话,上面那个 onChange 不会触发
+            if scenePhase == .active { store.startChangePolling() }
         }
     }
 

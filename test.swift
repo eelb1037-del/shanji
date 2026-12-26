@@ -682,6 +682,104 @@ struct RunTests {
               && titledImage == .image(alt: "图", path: ".assets/a.png"),
               "行内:带标题的链接和图片照常识别")
 
+        // 23) 外部原地覆盖写:目录监听收不到,靠后台定时比对修改时间和大小(2026-12)
+        do {
+            let pollDir = dir.appendingPathComponent("poll", isDirectory: true)
+            try! fm.createDirectory(at: pollDir, withIntermediateDirectories: true)
+            let aURL = pollDir.appendingPathComponent("甲.md"), bURL = pollDir.appendingPathComponent("乙.md")
+            try! "甲的标题\n正文".write(to: aURL, atomically: true, encoding: .utf8)
+            try! "乙的标题\n正文".write(to: bURL, atomically: true, encoding: .utf8)
+            let poll = NoteStore(directory: pollDir, defaults: MemoryDefaults())
+            poll.showsSaveFailureAlert = false
+            poll.changePollInterval = 0.05
+            func settle(_ seconds: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+            // 原地覆盖写:同一个文件、不走临时文件,目录监听收不到。修改时间拨到 5 秒后,不依赖时间戳精度
+            func overwriteInPlace(_ url: URL, _ text: String) {
+                let handle = try! FileHandle(forWritingTo: url)
+                try! handle.truncate(atOffset: 0)
+                try! handle.write(contentsOf: Data(text.utf8))
+                try? handle.close()
+                try! fm.setAttributes([.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: url.path)
+            }
+            let title = { (id: String) in poll.notes.first { $0.id == id }?.title }
+            _ = poll.select("甲")
+
+            let known = poll.knownFileMeta()
+            check(known.count == 2 && NoteStore.diskDiffers(folder: pollDir, known: known) == false,
+                  "定时比对:磁盘和上次读到的一样时不动")
+            overwriteInPlace(bURL, "外部改过\n正文")
+            check(NoteStore.diskDiffers(folder: pollDir, known: known) == true, "定时比对:原地覆盖写能发现")
+            let cURL = pollDir.appendingPathComponent("丙.md")
+            try! "新增".write(to: cURL, atomically: true, encoding: .utf8)
+            check(NoteStore.diskDiffers(folder: pollDir, known: known) == true, "定时比对:外部新增能发现")
+            try! fm.removeItem(at: cURL)
+            try! fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: pollDir.path)
+            let unreadable = NoteStore.diskDiffers(folder: pollDir, known: known)
+            try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: pollDir.path)
+            check(unreadable == nil, "定时比对:目录读不出来返回 nil,不和「没有变化」混为一谈")
+
+            poll.startChangePolling()
+            poll.startChangePolling()   // 重复调用不会起第二个
+            settle(0.25)
+            check(title("乙") == "外部改过" && poll.selectedId == "甲" && poll.draft == "甲的标题\n正文",
+                  "定时同步:非当前笔记被原地覆盖写,几秒内刷进列表,当前笔记不受影响")
+            overwriteInPlace(aURL, "甲被外部改了\n正文")
+            settle(0.3)
+            check(poll.draft == "甲被外部改了\n正文" && title("甲") == "甲被外部改了"
+                  && poll.saveStatus.hasPrefix("已同步外部修改"),
+                  "定时同步:当前笔记被原地覆盖写、本地没有未保存的改动时,编辑区跟着更新")
+            poll.draft = "本地正在写的草稿"
+            overwriteInPlace(aURL, "甲又被外部改了\n正文")
+            settle(0.3)
+            check(poll.draft == "本地正在写的草稿"
+                  && (try? String(contentsOf: aURL, encoding: .utf8)) == "甲又被外部改了\n正文"
+                  && !poll.flushPendingSave() && poll.canSaveDraftCopy,
+                  "定时同步:本地有未保存的改动时不覆盖草稿,保存时照常拦住冲突")
+            poll.saveDraftCopy()
+            _ = poll.select("甲")
+            poll.draft = "自己改的\n正文"
+            poll.scheduleSave()
+            settle(0.7)
+            check((try? String(contentsOf: aURL, encoding: .utf8)) == "自己改的\n正文"
+                  && NoteStore.diskDiffers(folder: pollDir, known: poll.knownFileMeta()) == false,
+                  "定时比对:自己保存之后不把自己的写入当成外部修改(否则每 3 秒白同步一次)")
+
+            poll.stopChangePolling()
+            settle(0.3)   // 停之前已经在路上的那一次比对让它跑完
+            overwriteInPlace(bURL, "停掉之后改的\n正文")
+            settle(0.4)
+            check(title("乙") == "外部改过", "定时同步:停掉(切到后台)之后不再同步")
+
+            poll.startChangePolling()
+            settle(0.25)
+            let countBeforeLock = poll.notes.count
+            try! fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: pollDir.path)
+            settle(0.3)
+            let errorWhileLocked = poll.folderError
+            try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: pollDir.path)
+            settle(0.3)
+            check((errorWhileLocked ?? "").hasPrefix("读取笔记目录失败") && poll.notes.count == countBeforeLock
+                  && poll.folderError == nil,
+                  "定时同步:目录中途读不了时说明原因、列表不清空,恢复后提示消失")
+            poll.stopChangePolling()
+
+            // 启动时目录就读不了(列表是空的):目录恢复后整体重读,并选中第一篇
+            let blindPollDir = dir.appendingPathComponent("poll-blind", isDirectory: true)
+            try! fm.createDirectory(at: blindPollDir, withIntermediateDirectories: true)
+            try! "迟到的笔记\n正文".write(to: blindPollDir.appendingPathComponent("迟到.md"), atomically: true, encoding: .utf8)
+            try! fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: blindPollDir.path)
+            let blindPoll = NoteStore(directory: blindPollDir, defaults: MemoryDefaults())
+            let blindPollError = blindPoll.folderError
+            try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: blindPollDir.path)
+            blindPoll.changePollInterval = 0.05
+            blindPoll.startChangePolling()
+            settle(0.3)
+            check(blindPollError != nil && blindPoll.notes.map(\.id) == ["迟到"] && blindPoll.selectedId == "迟到"
+                  && blindPoll.draft == "迟到的笔记\n正文" && blindPoll.folderError == nil,
+                  "定时同步:启动时目录读不了、列表是空的,目录恢复后整体重读并选中第一篇")
+            blindPoll.stopChangePolling()
+        }
+
         if failures.isEmpty {
             print("✅ 全部 \(passed) 项测试通过")
         } else {

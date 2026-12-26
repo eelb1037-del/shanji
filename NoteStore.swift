@@ -237,6 +237,10 @@ final class NoteStore: ObservableObject {
     private var saveTask: Task<Void, Never>?
     private var syncDebounceTask: Task<Void, Never>?
     private var folderWatcher: DispatchSourceFileSystemObject?
+    /// 后台定时比对(见 startChangePolling)。changePollInterval 测试时调短
+    private var pollTask: Task<Void, Never>?
+    private var pollSawReadableFolder = true
+    var changePollInterval: TimeInterval = 3
     private var pinnedIds: Set<String> = []
     private var didAlertSaveFailure = false
 
@@ -279,6 +283,7 @@ final class NoteStore: ObservableObject {
 
     deinit {
         folderWatcher?.cancel()
+        pollTask?.cancel()
     }
 
     /// 切换笔记目录(支持选到 iCloud Drive 目录实现零配置多机同步)
@@ -314,6 +319,7 @@ final class NoteStore: ObservableObject {
         loadAll()
         openNote(notes.first?.id)
         startFolderWatcher()
+        pollSawReadableFolder = true
         saveStatus = "已切换笔记目录"
         return true
     }
@@ -371,6 +377,86 @@ final class NoteStore: ObservableObject {
         source.setCancelHandler { close(fd) }
         source.resume()
         folderWatcher = source
+    }
+
+    // MARK: 外部原地覆盖写的同步
+
+    /// 目录监听只对新建、删除、改名、「写临时文件再替换」有反应;别的工具原地覆盖写(重定向、追加)要靠这里。
+    /// 应用在前台时每隔几秒在后台比对一次各篇的修改时间和大小,和上次读到的不一样才回主线程同步一次:
+    /// 没改动的时候主线程不读盘。目录读不出来时只同步一次(同步会保留列表并说明原因),不反复触发
+    func startChangePolling() {
+        guard pollTask == nil else { return }
+        pollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64((self?.changePollInterval ?? 3) * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                await self.pollExternalChanges()
+            }
+        }
+    }
+
+    func stopChangePolling() {
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
+    private func pollExternalChanges() async {
+        let target = folder
+        let known = knownFileMeta()
+        let result = await Task.detached(priority: .utility) { Self.diskDiffers(folder: target, known: known) }.value
+        guard let differs = result else {
+            if pollSawReadableFolder {
+                pollSawReadableFolder = false
+                syncExternalEdits()
+            }
+            return
+        }
+        let backToReadable = !pollSawReadableFolder
+        pollSawReadableFolder = true
+        // 还处在「目录读不了」的状态(不管是比对发现的,还是启动、切回前台时留下的),恢复后整体重读:
+        // 光靠同步只会把列表填上,编辑区还是空的
+        if backToReadable || folderError != nil {
+            reloadNotes()
+        } else if differs {
+            syncExternalEdits()
+        }
+    }
+
+    /// 各篇笔记上次读到的修改时间与大小。只算列表里的笔记:改名、删除留在缓存里的旧条目磁盘上已经没有,算进去会每次都判成「有变化」
+    func knownFileMeta() -> [String: (Date, UInt64)] {
+        var known: [String: (Date, UInt64)] = [:]
+        known.reserveCapacity(notes.count)
+        for note in notes {
+            if let meta = fileMetaCache[note.id] { known[note.id] = meta }
+        }
+        return known
+    }
+
+    /// 磁盘上各篇的修改时间与大小,取法和 fileMeta 一致。目录读不出来返回 nil
+    nonisolated static func diskMeta(in folder: URL) -> [String: (Date, UInt64)]? {
+        let files: [URL]
+        do {
+            files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])
+        } catch {
+            return nil
+        }
+        var meta: [String: (Date, UInt64)] = [:]
+        meta.reserveCapacity(files.count)
+        for url in files where url.pathExtension == "md" {
+            guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                  let mtime = values.contentModificationDate else { continue }
+            meta[url.deletingPathExtension().lastPathComponent] = (mtime, UInt64(max(0, values.fileSize ?? 0)))
+        }
+        return meta
+    }
+
+    /// 磁盘上的笔记和上次读到的是否有出入(新增、删除、改过都算)。目录读不出来返回 nil,和「没有变化」区分开
+    nonisolated static func diskDiffers(folder: URL, known: [String: (Date, UInt64)]) -> Bool? {
+        guard let disk = diskMeta(in: folder) else { return nil }
+        if disk.count != known.count { return true }
+        return disk.contains { id, meta in
+            known[id].map { $0.0 != meta.0 || $0.1 != meta.1 } ?? true
+        }
     }
 
     // MARK: 置顶(.pins.json 与笔记同目录,纯文本可迁出)

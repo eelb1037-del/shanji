@@ -115,7 +115,10 @@ struct Bench {
         let urls = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])) ?? []
         func t(_ label: String, _ op: () -> Void) { let a = now(); op(); print(String(format: "  %@：%.1f ms（%.0f 微秒/篇）", label, ms(a, now()), ms(a, now()) * 1000 / Double(n))) }
         var sink = 0
-        t("列目录（预取属性）") { sink += urls.count }
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
+        t("列目录（预取属性）") { sink += ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys))) ?? []).count }
+        let known = NoteStore.diskMeta(in: dir) ?? [:]
+        t("定时比对（列目录 + 预取属性 + 逐篇比对；应用在前台时后台每 3 秒一次）") { if NoteStore.diskDiffers(folder: dir, known: known) == true { sink += 1 } }
         t("resourceValues（预取缓存）") { for u in urls { if let v = try? u.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]) { sink += v.fileSize ?? 0 } } }
         t("attributesOfItem（stat）") { for u in urls { sink += (try? fm.attributesOfItem(atPath: u.path).count) ?? 0 } }
         var texts: [String] = []
