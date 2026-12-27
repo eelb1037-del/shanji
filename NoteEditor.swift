@@ -125,6 +125,8 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
     weak var storage: NSTextStorage?
     /// 字符被改动后回调(交给 SwiftUI 绑定去存盘)
     var onTextChange: ((String) -> Void)?
+    /// 输入法是否正在组词(组词期间不回写草稿,避免未确认的拼音触发自动保存和改名)
+    var isComposing: (() -> Bool)?
     /// 当前的光标/选区(重排时用它判断标记显隐)
     var currentSelection: (() -> NSRange)?
     /// 外观或主题色板变化后回调(用于刷新光标色、选区色、默认输入色)
@@ -160,7 +162,9 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
             guard editedMask.contains(.editedCharacters), !restyling else { return }
             let text = textStorage.string
             restyle(around: editedRange, delta: delta)
-            onTextChange?(text)
+            if isComposing?() != true {
+                onTextChange?(text)
+            }
         }
     }
 
@@ -245,12 +249,18 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         if start > 0 { lines.append(contentsOf: old.prefix(start)) }
 
         var fence = start > 0 ? old[start - 1].fenceAfter : nil
-        // 这次改动之前、行首在同一位置上的那一行。改动所在的行,以及它后面跟着重排的行,按位置对回去;
-        // 对不上的(粘进来的新行、并起来的行)是 nil
+        // 这次改动之前对应的旧行:
+        // - 编辑区间之后的行按 loc - delta 找回原行(不能先查 loc,否则可能撞上别的旧行)
+        // - 编辑起点之前或起点上的行按 loc 找回原行
+        // - 落在编辑区间内部的新增/替换行没有对应旧行,返回 nil
         func previousLine(_ i: Int) -> Line? {
             let loc = ranges[i].location
-            if let j = index(atLocation: loc, in: old) { return old[j] }
-            if loc >= NSMaxRange(edited), let j = index(atLocation: loc - delta, in: old) { return old[j] }
+            if loc >= NSMaxRange(edited) {
+                return index(atLocation: loc - delta, in: old).map { old[$0] }
+            }
+            if loc <= edited.location {
+                return index(atLocation: loc, in: old).map { old[$0] }
+            }
             return nil
         }
         var i = start
@@ -380,19 +390,41 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         var line = Line(range: r)
         let text = s.substring(with: r)
         line.text = r.length > Self.textKeptAbove ? text : nil
-        // 被这次改动替换掉的旧范围(相对行首);上一行记的样式段和裸链接按它对到改动之后
-        let editStart: Int, editEnd: Int, editDelta: Int
-        if let previous, let e = exactEdit(previous: previous, newRange: r, in: s, reported: edited) {
-            (editStart, editEnd, editDelta) = (e.start, e.end, e.delta)
+        // 被这次改动替换掉的旧范围(相对行首);上一行记的样式段和裸链接按它对到改动之后。
+        // 1) 完全在编辑区间之后的行:正文没变,旧样式段相对行首的偏移原样有效(不能套全局 delta)
+        // 2) 编辑完全落在本行内(edited 可能顺带包含本行末尾的 \n,且未增删换行):
+        //    优先用 exactEdit,否则旧终点 = NSMaxRange(edited) - delta(edited 是编辑后的新范围)
+        // 3) 跨行编辑压到本行:行内相对偏移不可靠,放弃旧缓存
+        let untouchedAfterEdit = r.location >= NSMaxRange(edited)
+        let lineFullEnd = NSMaxRange(s.lineRange(for: NSRange(location: r.location, length: 0)))
+        let singleLineEdit: Bool
+        if let previous, !untouchedAfterEdit {
+            singleLineEdit = edited.location >= r.location && NSMaxRange(edited) <= lineFullEnd
+                && (r.length - previous.range.length == delta)
         } else {
-            editStart = max(0, edited.location - r.location)
-            editEnd = NSMaxRange(edited) - r.location
-            editDelta = delta
+            singleLineEdit = false
         }
-        if let previous {
+        let editStart: Int, editEnd: Int, editDelta: Int
+        let linkPrevious: Line?
+        if let previous, untouchedAfterEdit {
+            line.written = previous.written
+            (editStart, editEnd, editDelta) = (0, 0, 0)
+            linkPrevious = nil
+        } else if let previous, singleLineEdit {
+            if let e = exactEdit(previous: previous, newRange: r, in: s, reported: edited) {
+                (editStart, editEnd, editDelta) = (e.start, e.end, e.delta)
+            } else {
+                editStart = edited.location - r.location
+                editEnd = max(editStart, NSMaxRange(edited) - delta - r.location)
+                editDelta = delta
+            }
             line.written = previous.written.compactMap { seg in
                 Self.shifted(seg.range, editStart: editStart, editEnd: editEnd, delta: editDelta).map { Segment(range: $0, run: seg.run, para: seg.para) }
             }
+            linkPrevious = previous
+        } else {
+            (editStart, editEnd, editDelta) = (0, 0, 0)
+            linkPrevious = nil
         }
         let wasInCode = fence != nil
         var style = MarkdownParser.line(text, isTitle: isTitle)
@@ -414,7 +446,7 @@ final class NoteStyler: NSObject, NSTextStorageDelegate {
         line.fenceAfter = fence
         line.hasHidden = !style.hiddenMarks.isEmpty
         if !wasInCode, style.kind != .codeFence {
-            (line.links, line.linksPending) = resolveLinks(for: text, at: r, previous: previous, editStart: editStart, editEnd: editEnd, delta: editDelta)
+            (line.links, line.linksPending) = resolveLinks(for: text, at: r, previous: linkPrevious, editStart: editStart, editEnd: editEnd, delta: editDelta)
             setInlines(&line, text: text)
         }
         switch style.kind {
@@ -1114,6 +1146,13 @@ final class NoteTextView: NSTextView {
     var onTagClick: ((String) -> Void)?
     /// 粘贴图片回调:把 PNG 数据存到 .assets/ 并返回相对路径
     var onPasteImage: ((Data) -> String?)?
+    /// 输入法结束组词后回调(例如按回车直接提交英文时字符没变,不会触发 editedCharacters)
+    var onFinishComposition: (() -> Void)?
+
+    override func unmarkText() {
+        super.unmarkText()
+        onFinishComposition?()
+    }
 
     override func paste(_ sender: Any?) {
         if isEditable, let onPasteImage, let pngData = Self.imageDataFromPasteboard(.general) {
@@ -1368,6 +1407,7 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
     private var textBinding: Binding<String> = .constant("")
     private var focusBinding: Binding<Bool> = .constant(false)
     private var replacingText = false
+    private var lastSyncedText = ""
     private var pendingSelection = NSRange(location: 0, length: 0)
     /// 测试要读它:等延后的显隐更新真的做完再比对(见 test.swift 的 settle)
     var revealScheduled = false
@@ -1417,9 +1457,20 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
         super.init()
         styler.storage = storage
         styler.currentSelection = { [weak self] in self?.textView.selectedRange() ?? NSRange(location: 0, length: 0) }
+        styler.isComposing = { [weak self] in self?.textView.hasMarkedText() ?? false }
         styler.onTextChange = { [weak self] text in
             // 外部整体替换文本时也会走到这里,不回写
-            if self?.replacingText == false { self?.textBinding.wrappedValue = text }
+            guard let self, !self.replacingText else { return }
+            self.lastSyncedText = text
+            self.textBinding.wrappedValue = text
+        }
+        tv.onFinishComposition = { [weak self] in
+            guard let self, !self.replacingText, !self.textView.hasMarkedText() else { return }
+            let text = self.textView.string
+            if text != self.lastSyncedText {
+                self.lastSyncedText = text
+                self.textBinding.wrappedValue = text
+            }
         }
         styler.onPaletteChange = { [weak self] in
             self?.applyThemeColors()
@@ -1442,12 +1493,15 @@ final class NoteEditorController: NSObject, NSTextViewDelegate {
         textView.onPasteImage = onPasteImage
         styler.resolveAssetURL = resolveAssetURL
         let value = text.wrappedValue
-        if textView.string != value {
+        // 输入法组词期间草稿尚未回写,value 仍等于组词前的基线;此时界面重绘不能把未确认的拼音冲掉
+        let composingSameBase = textView.hasMarkedText() && value == lastSyncedText
+        if !composingSameBase && textView.string != value {
             // 外部赋值(恢复版本、吸收外部修改、切换笔记):整体替换,撤销栈清空
             let caret = min(textView.selectedRange().location, (value as NSString).length)
             replacingText = true
             textView.string = value // 整体替换本身就会触发一次全文重排（didProcessEditing），不必再排一遍
             replacingText = false
+            lastSyncedText = value
             textView.setSelectedRange(NSRange(location: caret, length: 0))
             if caret == 0 {
                 scrollView.contentView.scroll(to: NSPoint(x: 0, y: -scrollView.contentInsets.top))

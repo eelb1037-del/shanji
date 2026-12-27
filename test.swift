@@ -895,6 +895,110 @@ struct RunTests {
             blindPoll.stopChangePolling()
         }
 
+        // 24) reloadNotes 保护未保存草稿与冲突基线(v0.3.5)
+        do {
+            let reloadDir = dir.appendingPathComponent("reload-protect", isDirectory: true)
+            try! fm.createDirectory(at: reloadDir, withIntermediateDirectories: true)
+            let aURL = reloadDir.appendingPathComponent("A.md"), bURL = reloadDir.appendingPathComponent("B.md")
+            try! "笔记A\n旧内容".write(to: aURL, atomically: true, encoding: .utf8)
+            try! "笔记B\n正文".write(to: bURL, atomically: true, encoding: .utf8)
+            try! Data().write(to: reloadDir.appendingPathComponent(".seeded"))
+
+            // 24a: 存在未保存草稿且保存失败时,期间当前笔记被外部删除 → reloadNotes 不应丢弃草稿或清除警告
+            let s1 = NoteStore(directory: reloadDir, defaults: MemoryDefaults())
+            s1.showsSaveFailureAlert = false
+            _ = s1.select("A")
+            s1.draft = "笔记A\n珍贵的未保存草稿"
+            try! fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: reloadDir.path)
+            try! fm.setAttributes([.posixPermissions: 0o444], ofItemAtPath: aURL.path)
+            _ = s1.flushPendingSave()
+            let hadFailure = s1.saveFailure != nil && s1.canSaveDraftCopy
+            try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: reloadDir.path)
+            try! fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: aURL.path)
+            try! fm.removeItem(at: aURL)
+            s1.reloadNotes()
+            check(hadFailure && s1.selectedId == "A" && s1.draft == "笔记A\n珍贵的未保存草稿"
+                  && s1.saveFailure != nil && s1.canSaveDraftCopy,
+                  "重载保护:当前笔记被外部删除后重载,未保存草稿与保存失败警告保持不动")
+
+            // 24b: 存在未保存草稿且期间当前笔记被外部修改 → reloadNotes 不应刷新冲突基线覆盖外部修改
+            try! "笔记A\n旧内容".write(to: aURL, atomically: true, encoding: .utf8)
+            let s2 = NoteStore(directory: reloadDir, defaults: MemoryDefaults())
+            s2.showsSaveFailureAlert = false
+            _ = s2.select("A")
+            s2.draft = "笔记A\n本地未保存草稿"
+            try! "笔记A\n外部新版本".write(to: aURL, atomically: true, encoding: .utf8)
+            s2.reloadNotes()
+            let saveBlocked = !s2.flushPendingSave()
+            let diskAfter = try? String(contentsOf: aURL, encoding: .utf8)
+            check(saveBlocked && diskAfter == "笔记A\n外部新版本" && s2.draft == "笔记A\n本地未保存草稿"
+                  && s2.canSaveDraftCopy,
+                  "重载保护:当前笔记被外部修改后重载,不绕过冲突检查覆盖外部内容")
+        }
+
+        // 25) 新建笔记首次保存改名不递增 editorSessionID(避免重建编辑器光标跳回行首)(v0.3.5)
+        do {
+            let sessDir = dir.appendingPathComponent("session-id", isDirectory: true)
+            try! fm.createDirectory(at: sessDir, withIntermediateDirectories: true)
+            try! "已有\n正文".write(to: sessDir.appendingPathComponent("已有.md"), atomically: true, encoding: .utf8)
+            try! Data().write(to: sessDir.appendingPathComponent(".seeded"))
+            let s = NoteStore(directory: sessDir, defaults: MemoryDefaults())
+            s.showsSaveFailureAlert = false
+            let beforeCreate = s.editorSessionID
+            _ = s.createNote()
+            let afterCreate = s.editorSessionID
+            let initialId = s.selectedId
+            s.draft = "周会记录\n第一条"
+            let saved = s.flushPendingSave()
+            let renamedId = s.selectedId
+            let afterRename = s.editorSessionID
+            _ = s.select("已有")
+            let afterSelect = s.editorSessionID
+            check(afterCreate > beforeCreate && initialId == "未命名" && saved
+                  && renamedId == "周会记录" && afterRename == afterCreate && afterSelect > afterRename,
+                  "编辑器会话:新建和切笔记递增 editorSessionID,首次保存改名保持不变")
+        }
+
+        // 26) syncExternalEdits 在当前笔记仅 mtime 变动时刷新 fileMetaCache,避免定时比对死循环(v0.3.5)
+        do {
+            let metaDir = dir.appendingPathComponent("meta-refresh", isDirectory: true)
+            try! fm.createDirectory(at: metaDir, withIntermediateDirectories: true)
+            let aURL = metaDir.appendingPathComponent("A.md")
+            try! "标题\n相同正文".write(to: aURL, atomically: true, encoding: .utf8)
+            try! Data().write(to: metaDir.appendingPathComponent(".seeded"))
+            let s = NoteStore(directory: metaDir, defaults: MemoryDefaults())
+            s.showsSaveFailureAlert = false
+            _ = s.select("A")
+            try! fm.setAttributes([.modificationDate: Date().addingTimeInterval(15)], ofItemAtPath: aURL.path)
+            let before = NoteStore.diskDiffers(folder: metaDir, known: s.knownFileMeta())
+            s.syncExternalEdits()
+            let after = NoteStore.diskDiffers(folder: metaDir, known: s.knownFileMeta())
+            check(before == true && after == false,
+                  "外部同步:当前笔记仅时间戳变化时刷新元数据缓存,不再反复判定为有变化")
+        }
+
+        // 27) switchFolder 重启轮询并忽略旧目录在途比对(v0.3.5)
+        do {
+            let dirA = dir.appendingPathComponent("switch-a", isDirectory: true)
+            let dirB = dir.appendingPathComponent("switch-b", isDirectory: true)
+            try! fm.createDirectory(at: dirA, withIntermediateDirectories: true)
+            try! fm.createDirectory(at: dirB, withIntermediateDirectories: true)
+            try! "旧目录笔记".write(to: dirA.appendingPathComponent("旧.md"), atomically: true, encoding: .utf8)
+            try! "新目录笔记".write(to: dirB.appendingPathComponent("新.md"), atomically: true, encoding: .utf8)
+            try! Data().write(to: dirA.appendingPathComponent(".seeded"))
+            try! Data().write(to: dirB.appendingPathComponent(".seeded"))
+            let s = NoteStore(directory: dirA, defaults: MemoryDefaults())
+            s.showsSaveFailureAlert = false
+            s.changePollInterval = 0.05
+            s.startChangePolling()
+            let switched = s.switchFolder(to: dirB)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            s.stopChangePolling()
+            check(switched && s.folder == dirB.standardizedFileURL && s.notes.map(\.id) == ["新"]
+                  && s.selectedId == "新" && s.folderError == nil,
+                  "切换目录:开启定时同步期间切目录,新目录状态不受旧目录干扰")
+        }
+
         if failures.isEmpty {
             print("✅ 全部 \(passed) 项测试通过")
         } else {
@@ -1365,6 +1469,46 @@ struct RunTests {
         check(c.styler.link(at: swapURL.location + 2)?.absoluteString == "https://swap.example.com/z" && c.styler.lines.allSatisfy { !$0.linksPending },
               "编辑器:整行换掉时裸链接当场识别", { "" })
         sameAsFresh("编辑器:切换笔记后属性与整篇重排一致")
+
+        // 删字或替换变短时的样式缓存边界(v0.3.5):不能把编辑后终点误当旧终点导致假链接残留或整行隐形
+        load("Title\n`z`a.com `x`", caret: 0)
+        let dotComRange = ns(tv.string).range(of: ".com ")
+        let aPos = dotComRange.location - 1
+        st.replaceCharacters(in: dotComRange, with: "")
+        check(tv.string == "Title\n`z`a`x`" && st.attribute(.noteLink, at: aPos, effectiveRange: nil) == nil
+              && st.attribute(.underlineStyle, at: aPos, effectiveRange: nil) == nil,
+              "编辑器:删掉裸链接后缀后普通字母不残留链接和下划线", { "\(String(describing: st.attribute(.noteLink, at: aPos, effectiveRange: nil)))" })
+        sameAsFresh("编辑器:删掉裸链接后缀后属性与整篇重排一致")
+
+        let boldThenTail = "**" + String(repeating: "a", count: 35) + "** 123456789"
+        load("Title\n" + boldThenTail, caret: 0)
+        let line1Start = ns(tv.string).range(of: boldThenTail).location
+        st.replaceCharacters(in: NSRange(location: line1Start, length: (boldThenTail as NSString).length), with: "hello12345")
+        let replacedFont = st.attribute(.font, at: line1Start, effectiveRange: nil) as? NSFont
+        let replacedColor = st.attribute(.foregroundColor, at: line1Start, effectiveRange: nil) as? NSColor
+        check((replacedFont?.pointSize ?? 0) >= 10 && replacedColor != .clear,
+              "编辑器:选中加粗及后续正文替换成更短文字后,新文字保持正常可见(不隐形)",
+              { "font=\(replacedFont?.pointSize ?? -1), clear=\(replacedColor == .clear)" })
+        sameAsFresh("编辑器:选中加粗加正文替换变短后属性与整篇重排一致")
+
+        // 代码围栏变动导致后面未改动行跟着重排(delta != 0)
+        load("Title\n```\ncodeLine1\n```\n**123456**abcdefghijkl", caret: 0)
+        let openFence = ns(tv.string).range(of: "```\n")
+        st.replaceCharacters(in: openFence, with: "plainPrefix123456\n")
+        sameAsFresh("编辑器:删掉开围栏且偏移变化后,后续行属性与整篇重排一致")
+
+        // 输入法组词期间不回写未确认拼音,SwiftUI 刷新也不冲掉组词;结束组词后立刻回写(v0.3.5)
+        load("前缀", caret: 2)
+        tv.setMarkedText("nihao", selectedRange: NSRange(location: 5, length: 0), replacementRange: NSRange(location: 2, length: 0))
+        check(tv.hasMarkedText() && box.text == "前缀",
+              "编辑器:输入法组词期间不把未确认拼音回写到草稿", { "marked=\(tv.hasMarkedText()), box=\(esc(box.text))" })
+        c.update(text: text, isFocused: focus, isEnabled: true, placeholder: "")
+        check(tv.hasMarkedText() && tv.string == "前缀nihao",
+              "编辑器:输入法组词期间界面重绘不冲掉未确认拼音", { "marked=\(tv.hasMarkedText()), tv=\(esc(tv.string))" })
+        tv.unmarkText()
+        check(!tv.hasMarkedText() && box.text == "前缀nihao",
+              "编辑器:输入法结束组词(按回车提交原文)后立刻同步到草稿", { "marked=\(tv.hasMarkedText()), box=\(esc(box.text))" })
+
         win.orderOut(nil)
     }
 

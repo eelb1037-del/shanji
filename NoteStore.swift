@@ -199,6 +199,9 @@ final class DraftState: ObservableObject {
 final class NoteStore: ObservableObject {
     @Published var notes: [Note] = [] { didSet { notesRevision += 1 } }
     @Published var selectedId: String?
+    /// 编辑器会话标识:仅在真正打开/切换笔记时递增,首次自动保存把「未命名」改名时不递增,
+    /// 避免 SwiftUI 重建 NSTextView 导致光标跳回行首和撤销栈清空
+    @Published private(set) var editorSessionID = 0
     @Published var query = "" { didSet { refreshDerivedState() } }
     @Published var tagFilter: String? { didSet { refreshDerivedState() } }
     @Published var saveStatus = ""
@@ -310,6 +313,8 @@ final class NoteStore: ObservableObject {
             saveStatus = "切换目录失败：\(error.localizedDescription)"
             return false
         }
+        let wasPolling = pollTask != nil
+        stopChangePolling()
         folderWatcher?.cancel()
         folderWatcher = nil
         syncDebounceTask?.cancel()
@@ -323,6 +328,7 @@ final class NoteStore: ObservableObject {
         openNote(notes.first?.id)
         startFolderWatcher()
         pollSawReadableFolder = true
+        if wasPolling { startChangePolling() }
         saveStatus = "已切换笔记目录"
         return true
     }
@@ -407,9 +413,9 @@ final class NoteStore: ObservableObject {
         let target = folder
         let known = knownFileMeta()
         let result = await Task.detached(priority: .utility) { Self.diskDiffers(folder: target, known: known) }.value
-        // 读完盘再看一眼:等结果期间切到了后台(定时比对已经停掉),这次结果就不应用了。
+        // 读完盘再看一眼:等结果期间切到了后台(定时比对已经停掉)或切换了目录,这次结果就不应用了。
         // 切回前台时会先整体同步一次,不会漏掉改动
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, target == folder else { return }
         guard let differs = result else {
             if pollSawReadableFolder {
                 pollSawReadableFolder = false
@@ -567,11 +573,19 @@ final class NoteStore: ObservableObject {
         return files.filter { $0.pathExtension == "md" }
     }
 
-    /// 重新读一遍目录(目录读不了的时候界面上的「重新读取」)。没读到的话列表、选中项、草稿都不动
+    /// 重新读一遍目录(目录读不了的时候界面上的「重新读取」与目录恢复可读后的自动重载)。
+    /// 走增量同步而非 loadAll() 全清缓存:当前有未保存草稿时保留草稿和外部冲突基线(contentCache),
+    /// 不会因为期间笔记被外部删改而把草稿静默抹掉或绕过冲突检查;编辑区为空时再选中首篇
     func reloadNotes() {
-        loadAll()
+        if pinnedIds.isEmpty { loadPins() }
+        syncExternalEdits()
         guard folderError == nil else { return }
-        select(notes.contains { $0.id == selectedId } ? selectedId : notes.first?.id)
+        if selectedId == nil {
+            openNote(notes.first?.id)
+        } else if !isCurrentNoteEditable, let id = selectedId, let note = currentNote,
+                  (try? readNoteFile(note.url)) != nil {
+            openNote(id)
+        }
     }
 
     func loadAll() {
@@ -806,6 +820,7 @@ final class NoteStore: ObservableObject {
     }
 
     private func openNote(_ id: String?) {
+        editorSessionID &+= 1
         selectedId = id
         canSaveDraftCopy = false
         saveFailure = nil
@@ -912,11 +927,29 @@ final class NoteStore: ObservableObject {
 
         // 3) 同步当前笔记的外部修改(本地无未保存草稿时)
         if let id = currentId, let url = diskURLs[id], !hasUnsavedDraft {
-            if let disk = try? readNoteFile(url), disk != currentCached {
-                draft = disk
-                updateNote(id: id, url: url, content: disk)
-                saveStatus = "已同步外部修改 \(clockString(Date()))"
-                listChanged = false // updateNote 已排序并校验标签
+            if let disk = try? readNoteFile(url) {
+                if disk != currentCached {
+                    draft = disk
+                    updateNote(id: id, url: url, content: disk)
+                    saveStatus = "已同步外部修改 \(clockString(Date()))"
+                    listChanged = false // updateNote 已排序并校验标签
+                } else if let meta = fileMeta(url) {
+                    // 正文一致但 mtime/字节数变了(如 touch、元数据同步、CRLF↔LF):同步刷新缓存,避免定时比对每 3 秒重复触发
+                    let prev = fileMetaCache[id]
+                    if prev == nil || prev!.0 != meta.0 || prev!.1 != meta.1 {
+                        fileMetaCache[id] = meta
+                        if let idx = notes.firstIndex(where: { $0.id == id }), notes[idx].updatedAt != meta.0 {
+                            notes[idx].updatedAt = meta.0
+                            listChanged = true
+                        }
+                    }
+                }
+            } else if currentCached != nil {
+                // 原本可读的当前笔记在磁盘上变得不可读:更新为不可编辑态并刷新元数据缓存
+                draft = ""
+                updateNote(id: id, url: url, content: nil)
+                saveStatus = "无法读取此笔记，请检查文件权限或 UTF-8 编码"
+                listChanged = false
             }
         }
 

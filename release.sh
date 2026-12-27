@@ -42,7 +42,8 @@ fi
 # 重跑时标签可能已经打了一半:本地或远端的标签只要存在,就必须指向当前提交,否则打出来的包和标签对不上
 HEAD_COMMIT=$(git rev-parse HEAD)
 TAG_COMMIT=$(git rev-parse -q --verify "refs/tags/$VER^{commit}" 2>/dev/null || true)
-REMOTE_TAG_COMMIT=$(git rev-parse -q --verify "refs/remotes/origin/$VER^{commit}" 2>/dev/null || true)
+# 远端标签不在 refs/remotes/origin/ 下(那是分支命名空间),直接查 origin 的 refs/tags
+REMOTE_TAG_COMMIT=$(git ls-remote --tags origin "refs/tags/$VER^{}" "refs/tags/$VER" 2>/dev/null | awk 'NR==1{first=$1} /\^\{\}$/{peeled=$1} END{print (peeled ? peeled : first)}')
 for c in "$TAG_COMMIT" "$REMOTE_TAG_COMMIT"; do
   if [ -n "$c" ] && [ "$c" != "$HEAD_COMMIT" ]; then
     echo "❌ 标签 $VER 已经存在,指向的是另一个提交($(git log -1 --format='%h %s' "$c"))。换一个版本号,或者先回到那个提交"

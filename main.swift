@@ -684,6 +684,14 @@ struct EditorView: View {
         if let failure = store.saveFailure { return failure }
         return store.folderError ?? (statusTone(store.saveStatus) == .alert ? store.saveStatus : nil)
     }
+    /// 已有保存失败或目录报错占着主横幅时,若用户执行其它操作(另存草稿、导出 TXT、备份、切换目录)也失败,
+    /// 不吞掉新报错,在横幅内附带展示并允许单独关闭
+    private var secondaryAlertStatus: String? {
+        guard statusTone(store.saveStatus) == .alert,
+              let primary = alertStatus,
+              store.saveStatus != primary else { return nil }
+        return store.saveStatus
+    }
     /// 横幅上给哪些按钮、能不能关:只看有没有没存上的草稿,不看文案(见 statusBannerActions)
     private var bannerActions: StatusBannerActions { statusBannerActions(unsavedDraft: store.canSaveDraftCopy) }
     private var showsFolderError: Bool { alertStatus != nil && alertStatus == store.folderError }
@@ -817,39 +825,60 @@ struct EditorView: View {
 
     /// 出错或需要用户处理的状态:常驻横幅。有没存上的草稿给「另存草稿」「重试」;目录读不了给「重新读取」
     private func statusBanner(_ message: String) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-            Text(message)
-                .lineLimit(3)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 8)
-            if showsFolderError {
-                Button("重新读取") { store.reloadNotes() }
-                    .buttonStyle(.link)
-                    // 横幅顶部在系统标题栏热区里:叠一层捕获器才点得动
-                    .overlay(TopBandClickCatcher(toolTip: "重新读取笔记目录") { store.reloadNotes() })
-            }
-            if bannerActions.canSaveDraftCopy {
-                Button("另存草稿") { store.saveDraftCopy() }
-                    .buttonStyle(.link)
-                    .help("把当前草稿另存为新笔记,原笔记保持不变")
-                    .overlay(TopBandClickCatcher(toolTip: "把当前草稿另存为新笔记,原笔记保持不变") { store.saveDraftCopy() })
-            }
-            if bannerActions.canRetrySave {
-                Button("重试") { store.flushPendingSave() }
-                    .buttonStyle(.link)
-                    .overlay(TopBandClickCatcher(toolTip: "再试一次保存") { store.flushPendingSave() })
-            }
-            if alertIsDismissible {
-                Button { store.dismissStatusAlert() } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(secondaryColor)
-                        .frame(width: 20, height: 20)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                Text(message)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                if showsFolderError {
+                    Button("重新读取") { store.reloadNotes() }
+                        .buttonStyle(.link)
+                        // 横幅顶部在系统标题栏热区里:叠一层捕获器才点得动
+                        .overlay(TopBandClickCatcher(toolTip: "重新读取笔记目录") { store.reloadNotes() })
                 }
-                .buttonStyle(.plain)
-                .help("知道了")
-                .overlay(TopBandClickCatcher(toolTip: "知道了") { store.dismissStatusAlert() })
+                if bannerActions.canSaveDraftCopy {
+                    Button("另存草稿") { store.saveDraftCopy() }
+                        .buttonStyle(.link)
+                        .help("把当前草稿另存为新笔记,原笔记保持不变")
+                        .overlay(TopBandClickCatcher(toolTip: "把当前草稿另存为新笔记,原笔记保持不变") { store.saveDraftCopy() })
+                }
+                if bannerActions.canRetrySave {
+                    Button("重试") { store.flushPendingSave() }
+                        .buttonStyle(.link)
+                        .overlay(TopBandClickCatcher(toolTip: "再试一次保存") { store.flushPendingSave() })
+                }
+                if alertIsDismissible {
+                    Button { store.dismissStatusAlert() } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(secondaryColor)
+                            .frame(width: 20, height: 20)
+                    }
+                    .buttonStyle(.plain)
+                    .help("知道了")
+                    .overlay(TopBandClickCatcher(toolTip: "知道了") { store.dismissStatusAlert() })
+                }
+            }
+            if let extra = secondaryAlertStatus {
+                HStack(spacing: 8) {
+                    Text(extra)
+                        .font(.system(size: 11, weight: .regular))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button { store.saveStatus = "" } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(secondaryColor)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .help("关闭此提示")
+                    .overlay(TopBandClickCatcher(toolTip: "关闭此提示") { store.saveStatus = "" })
+                }
+                .padding(.leading, 22)
             }
         }
         .font(.system(size: 12, weight: .medium))
@@ -889,8 +918,8 @@ struct EditorView: View {
                         store.resolveAssetURL(path)
                     }
                 )
-                // 切换笔记时整个编辑器重建:撤销栈清空、回到顶部
-                .id(store.selectedId)
+                // 真正切换笔记时重建编辑器(清空撤销栈、回到顶部);首次自动保存把「未命名」改名时不重建
+                .id(store.editorSessionID)
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: "tray")
