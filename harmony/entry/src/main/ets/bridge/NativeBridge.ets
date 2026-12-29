@@ -129,6 +129,9 @@ export class NativeBridge {
   }
 
   private encodeUtf8(text: string): Uint8Array {
+    if (!text || text.length === 0) {
+      return new Uint8Array(0);
+    }
     const encoder = new util.TextEncoder();
     return encoder.encodeInto(text);
   }
@@ -249,9 +252,11 @@ export class NativeBridge {
     this.mkdirp(this.parentDir(path));
     const file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
     try {
-      const data = new Uint8Array(bytes.length);
-      data.set(bytes);
-      fs.writeSync(file.fd, data.buffer as ArrayBuffer);
+      if (bytes.length > 0) {
+        const data = new Uint8Array(bytes.length);
+        data.set(bytes);
+        fs.writeSync(file.fd, data.buffer as ArrayBuffer);
+      }
     } finally {
       fs.closeSync(file);
     }
@@ -503,8 +508,8 @@ export class NativeBridge {
 
   ensureSample(): string {
     try {
-      const dest = this.notesDir + '/welcome.md';
-      const raw = this.ctx.resourceManager.getRawFileContentSync('sample.md');
+      const dest = this.notesDir + '/welcome.txt';
+      const raw = this.ctx.resourceManager.getRawFileContentSync('sample.txt');
       this.writeBytesRaw(dest, raw);
       const r: PathResult = { ok: true, path: dest };
       return JSON.stringify(r);
@@ -539,7 +544,7 @@ export class NativeBridge {
     } else if (mode === 'theme') {
       opts.fileSuffixFilters = ['CSS|.css'];
     } else {
-      opts.fileSuffixFilters = ['Markdown|.md,.markdown,.mdown,.mkd,.mdx'];
+      opts.fileSuffixFilters = ['Text|.txt'];
     }
     pickerObj.select(opts).then((uris: Array<string>) => {
       if (!uris || uris.length === 0) {
@@ -557,8 +562,8 @@ export class NativeBridge {
             this.emitPickError(requestId, '请选择 .css 主题文件');
             return;
           }
-          if (mode !== 'theme' && !/\.(md|markdown|mdown|mkd|mdx|pdf)$/i.test(dest)) {
-            this.emitPickError(requestId, '请选择 Markdown 或 PDF 文件');
+          if (mode !== 'theme' && !/\.txt$/i.test(dest)) {
+            this.emitPickError(requestId, '请选择 .txt 文件');
             return;
           }
         }

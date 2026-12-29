@@ -12,7 +12,7 @@ export function baseName(path) {
 }
 
 export function noteTitle(path, content) {
-  const fallback = baseName(path).replace(/\.(md|markdown|mdown|mkd|mdx)$/i, '') || '未命名笔记';
+  const fallback = baseName(path).replace(/\.(txt|md|markdown|mdown|mkd|mdx)$/i, '') || '未命名笔记';
   const lines = String(content || '').split(/\r?\n/);
   for (let line of lines) {
     line = line.trim();

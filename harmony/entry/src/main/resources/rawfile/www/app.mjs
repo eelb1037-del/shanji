@@ -154,14 +154,14 @@ function applyViewMode() {
 async function refreshNotes() {
   let result = requireOk(native('listDir', state.notesDir));
   let entries = result.entries || [];
-  if (!entries.some((e) => e.isFile && /\.(md|markdown|mdown|mkd|mdx)$/i.test(e.name))) {
+  if (!entries.some((e) => e.isFile && /\.txt$/i.test(e.name))) {
     requireOk(native('ensureSample'));
     result = requireOk(native('listDir', state.notesDir));
     entries = result.entries || [];
   }
   const notes = [];
   for (const entry of entries) {
-    if (!entry.isFile || !/\.(md|markdown|mdown|mkd|mdx)$/i.test(entry.name)) continue;
+    if (!entry.isFile || !/\.txt$/i.test(entry.name)) continue;
     const path = state.notesDir.replace(/\/+$/, '') + '/' + entry.name;
     const old = state.notes.find((n) => n.path === path);
     let content = old?.content || '';
@@ -236,7 +236,7 @@ function scheduleSave() {
 
 async function newNote() {
   await saveCurrent();
-  const path = `${state.notesDir}/note-${Date.now().toString(36)}.md`;
+  const path = `${state.notesDir}/note-${Date.now().toString(36)}.txt`;
   requireOk(native('writeText', path, ''));
   state.notes.push({ path, name: baseName(path), mtimeMs: Date.now(), size: 0, content: '' });
   await openNote(path);

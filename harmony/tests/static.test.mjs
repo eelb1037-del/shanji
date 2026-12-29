@@ -12,6 +12,16 @@ test('hidden 属性不会被 fatal/welcome 的 display:grid 覆盖', () => {
   assert.match(html, /id="welcome" class="welcome"/);
 });
 
+test('原生空文件写入不调用 0 字节 writeSync，HAP 只自动加载/新建 txt', () => {
+  const nativeSource = fs.readFileSync(new URL('../../../ets/bridge/NativeBridge.ets', root), 'utf8');
+  const app = fs.readFileSync(new URL('app.mjs', root), 'utf8');
+  assert.match(nativeSource, /if \(!text \|\| text\.length === 0\)/);
+  assert.match(nativeSource, /if \(bytes\.length > 0\)/);
+  assert.match(nativeSource, /welcome\.txt/);
+  assert.match(app, /note-\$\{Date\.now\(\)\.toString\(36\)\}\.txt/);
+  assert.equal(app.includes('note-${Date.now().toString(36)}.md'), false);
+});
+
 test('页面引用本地 CSS/JS，不依赖远程资源', () => {
   assert.match(html, /href="\.\/style\.css"/);
   assert.match(html, /type="module" src="\.\/app\.mjs"/);
