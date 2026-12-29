@@ -190,7 +190,7 @@ async function openNote(path) {
   }
   $('welcome').hidden = true;
   $('current-title').textContent = noteTitle(path, state.content);
-  $('file-path').textContent = path;
+  $('current-title').title = path;
   renderList();
   applyViewMode();
   wordCount();
@@ -256,7 +256,7 @@ async function deleteCurrent() {
   state.dirty = false;
   editor.value = '';
   $('current-title').textContent = '选择一篇笔记';
-  $('file-path').textContent = '';
+  $('current-title').title = '';
   renderList();
   if (state.notes.length) await openNote(sortNotes(state.notes, state.pins)[0].path);
   else $('welcome').hidden = false;

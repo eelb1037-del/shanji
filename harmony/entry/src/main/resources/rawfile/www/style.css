@@ -76,7 +76,6 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .editor-head { display: flex; align-items: center; gap: 10px; min-height: 56px; padding: 8px 18px; border-bottom: 1px solid var(--border); }
 .file-meta { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
 #current-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#file-path { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .editor-actions { display: flex; gap: 6px; flex-shrink: 0; }
 .editor-actions button { min-width: 34px; padding: 5px 8px; }
 .editor-body { position: relative; flex: 1; min-height: 0; }

@@ -10,6 +10,7 @@ test('hidden 属性不会被 fatal/welcome 的 display:grid 覆盖', () => {
   assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;/);
   assert.match(html, /id="fatal" class="fatal" hidden/);
   assert.match(html, /id="welcome" class="welcome"/);
+  assert.equal(html.includes('id="file-path"'), false);
 });
 
 test('原生空文件写入不调用 0 字节 writeSync，HAP 只自动加载/新建 txt', () => {
