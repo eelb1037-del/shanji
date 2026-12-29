@@ -1,0 +1,11 @@
+{
+  "name": "shanji",
+  "version": "0.3.5",
+  "private": true,
+  "description": "闪记：本地 Markdown 记事本（macOS Swift 与 HarmonyOS HAP）",
+  "scripts": {
+    "test:harmony": "node --test harmony/tests/*.test.mjs",
+    "build:harmony": "sh harmony/scripts/build.sh",
+    "sign:harmony": "sh harmony/scripts/sign-local-test.sh"
+  }
+}

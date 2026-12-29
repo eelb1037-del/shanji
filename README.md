@@ -92,6 +92,14 @@ open build/闪记.app
 - 不做富文本工具栏 → 文件始终是纯 Markdown(任何编辑器都能打开),编辑区只是把 Markdown 渲染出来
 - 不做协作 / 数据库 / AI → 第一阶段明确不做(见 `docs/竞品调研-行业Top5.md` 第六节)
 
+## HarmonyOS HAP（与 macOS 共用 main）
+
+- 鸿蒙实现位于 `harmony/`，与 macOS Swift 源码共用同一 Git 仓库和版本来源，不单独发布 Release。
+- 本地测试：`npm run test:harmony`；构建：`npm run build:harmony`；本机测试签名：`npm run sign:harmony`。
+- 产物：`harmony/dist/Shanji-<版本>-unsigned.hap` 与 `Shanji-<版本>-debug-signed.hap`。
+- 当前为本地记事 MVP：新建/编辑/自动保存、搜索、置顶、删除、Markdown 预览、主题与字号设置、导入 .md。历史快照、随机回顾和菜单栏速记等 macOS 高级能力尚未移植。
+- 详见 `harmony/README.md`。
+
 ## 发版
 
 ```bash

@@ -1,0 +1,43 @@
+# 闪记 HarmonyOS HAP
+
+`harmony/` 是闪记的鸿蒙本地实现，与 macOS Swift 源码共存在同一个 Git 仓库的 `main`，不单独发布 Release。
+
+## 当前能力
+
+- 新建、编辑、删除 Markdown 笔记，350ms 自动保存；
+- 每篇笔记独立保存为应用沙箱 `shanji-data/notes/*.md`；
+- 标题/正文搜索、置顶、修改时间排序；
+- 编辑/预览切换，支持标题、粗体、行内代码、链接、列表、待办、引用、代码块和本地图片；
+- 暖纸、纯净、青竹、黑白四套主题，字号和行距设置；
+- 通过系统文件选择器导入 `.md`，支持文件关联打开；
+- 快捷键：Ctrl/Cmd+N 新建、Ctrl/Cmd+S 保存、Ctrl/Cmd+F 搜索、Ctrl/Cmd+B/I/E 加粗/斜体/行内代码、Shift+Ctrl/Cmd+L 待办切换。
+
+当前版本是本地记事 MVP，不包含 macOS 版的历史快照、随机回顾、菜单栏速记和原生编辑器标记自动收起等高级能力。
+
+## 构建与测试
+
+从仓库根目录执行：
+
+```sh
+npm run test:harmony     # 核心纯逻辑测试
+npm run build:harmony    # 同步版本号并构建未签名 HAP
+npm run sign:harmony     # 使用本机 UDID 和 SDK 测试证书签名
+hdc install -r harmony/dist/Shanji-0.3.5-debug-signed.hap
+```
+
+版本号唯一来源是根目录 `package.json`；`scripts/sync-version.mjs` 会同步到 HAP 的 `AppScope/app.json5`、`oh-package.json5` 和 `NativeBridge.ets`。
+
+## 结构
+
+- `entry/src/main/ets/`：UIAbility、ArkWeb 页面与原生文件桥接；
+- `entry/src/main/resources/rawfile/www/`：自包含的 HTML/CSS/ES Module 笔记前端；
+- `entry/src/main/resources/rawfile/sample.md`：首次启动的欢迎笔记；
+- `tests/`：不依赖 DOM 的标题、搜索、排序与 Markdown 安全渲染测试；
+- `scripts/`：构建、版本同步与本机测试签名。
+
+## 数据与安全
+
+- 笔记仅保存在应用沙箱，不需要账号、网络或第三方服务；
+- 原生桥接限制文件访问在应用沙箱内；
+- 页面禁止远程脚本和远程连接，Markdown 内嵌 HTML 默认转义，`javascript:` 等危险链接不会执行；
+- 本地图片通过 `/api/local/` 受控读取；外部 http/https/mailto 链接交给系统打开。

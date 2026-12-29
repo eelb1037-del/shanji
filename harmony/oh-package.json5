@@ -1,0 +1,10 @@
+{
+  "modelVersion": "5.0.0",
+  "name": "shanji-hap",
+  "version": "0.3.5",
+  "description": "Shanji packaged as a local HarmonyOS HAP",
+  "main": "",
+  "author": "",
+  "license": "MIT",
+  "dependencies": {}
+}

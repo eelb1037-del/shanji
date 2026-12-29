@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "闪记本地 Markdown 记事本"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "闪记本地 Markdown 记事本"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "闪记"
+    }
+  ]
+}

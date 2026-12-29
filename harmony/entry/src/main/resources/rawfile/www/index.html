@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="warm">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';">
+  <title>闪记</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark">✎</span><strong>闪记</strong></div>
+      <button id="new-note" class="primary" title="新建笔记 (Ctrl/Cmd+N)">＋ 新建</button>
+      <button id="import-note" title="导入 Markdown 文件">导入</button>
+      <div class="spacer"></div>
+      <button id="toggle-preview" title="编辑 / 预览">预览</button>
+      <button id="toggle-settings" title="外观设置">⚙</button>
+    </header>
+
+    <main class="workspace">
+      <aside class="sidebar">
+        <div class="search-wrap"><input id="search" type="search" placeholder="搜索标题或正文（Ctrl/Cmd+F）" autocomplete="off"></div>
+        <div id="note-list" class="note-list" aria-label="笔记列表"></div>
+        <div id="list-empty" class="empty" hidden>没有匹配的笔记</div>
+      </aside>
+
+      <section class="editor-pane">
+        <div class="editor-head">
+          <div class="file-meta"><strong id="current-title">选择一篇笔记</strong><span id="file-path"></span></div>
+          <div class="editor-actions">
+            <button data-cmd="bold" title="加粗 Ctrl/Cmd+B"><b>B</b></button>
+            <button data-cmd="italic" title="斜体 Ctrl/Cmd+I"><i>I</i></button>
+            <button data-cmd="code" title="行内代码 Ctrl/Cmd+E">&lt;/&gt;</button>
+            <button data-cmd="task" title="待办">☑</button>
+            <button id="toggle-pin" title="置顶 / 取消置顶">☆</button>
+            <button id="delete-note" class="danger" title="删除笔记">删除</button>
+          </div>
+        </div>
+        <div class="editor-body">
+          <textarea id="editor" spellcheck="false" placeholder="开始写点什么…" aria-label="笔记正文"></textarea>
+          <article id="preview" class="markdown-preview" hidden></article>
+          <div id="welcome" class="welcome">正在读取笔记…</div>
+        </div>
+        <footer class="statusbar">
+          <span id="save-status">准备就绪</span>
+          <span id="note-count">0 篇笔记</span>
+          <span id="word-count">0 字</span>
+        </footer>
+      </section>
+    </main>
+  </div>
+
+  <section id="settings" class="settings" hidden aria-label="外观设置">
+    <div class="settings-head"><strong>外观与设置</strong><button id="close-settings">×</button></div>
+    <label>主题
+      <select id="theme-select">
+        <option value="warm">暖纸</option>
+        <option value="clean">纯净</option>
+        <option value="green">青竹</option>
+        <option value="dark">黑白</option>
+      </select>
+    </label>
+    <label>字号 <output id="font-size-value">18px</output>
+      <input id="font-size" type="range" min="14" max="26" step="1" value="18">
+    </label>
+    <label>行距 <output id="line-height-value">1.7</output>
+      <input id="line-height" type="range" min="1.4" max="2.1" step="0.1" value="1.7">
+    </label>
+    <p class="settings-note">笔记以独立 .md 文件保存在应用沙箱；无需账号，不联网。</p>
+  </section>
+
+  <div id="fatal" class="fatal" hidden></div>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>
