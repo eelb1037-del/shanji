@@ -31,6 +31,7 @@
   --shadow: 0 10px 40px rgba(0, 0, 0, 0.35); color-scheme: dark;
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
 body, button, input, textarea, select { font-family: "Open Sans", "PingFang SC", "HarmonyOS Sans", sans-serif; }
 body { background: var(--bg); color: var(--text); font-size: 14px; }

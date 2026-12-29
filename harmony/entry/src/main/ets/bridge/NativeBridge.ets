@@ -775,6 +775,7 @@ export class NativeBridge {
       copy.set(raw);
       return this.makeResponse(copy.buffer as ArrayBuffer, this.mimeOf(rel), 200);
     } catch (err) {
+      hilog.error(DOMAIN, TAG, 'interceptUrl failed %{public}s: %{public}s', url, errMessage(err));
       return this.textResponse(404, 'not found');
     }
   }
