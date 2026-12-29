@@ -41,7 +41,7 @@
             "uris": [
               {
                 "scheme": "file",
-                "type": "general.plainText",
+                "type": "general.plain-text",
                 "linkFeature": "FileOpen"
               }
             ]
