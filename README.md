@@ -17,6 +17,8 @@
 2. 首次打开若提示无法验证开发者:右键 → 打开
 3. 允许访问「文稿」文件夹(笔记默认存在 `~/Documents/闪记/`)
 
+跨平台正文、稳定笔记 ID、置顶、历史和设置的 Shanji Vault v1 规范见 [`docs/data-format.md`](docs/data-format.md)，机器可读 Schema 与示例位于 `schemas/`。当前仅建立规范和测试，不会自动改写现有笔记。
+
 ## 运行
 
 ```bash
@@ -105,7 +107,9 @@ open build/闪记.app
 ### 日常提交与 CI
 
 - 推送 `main` 或提交 PR 时，`.github/workflows/ci.yml` 在 macOS runner 上运行：
+  - `npm ci --ignore-scripts`：安装数据格式校验依赖；
   - `./test.sh`：数据层逻辑测试 + 编辑器行为测试 + 整个应用类型检查；
+  - `npm run test:harmony`：HarmonyOS 核心逻辑与跨平台数据格式测试；
   - `./build.sh`：构建 `build/闪记.app`。
 - CI 只验证，不会上传构建产物，也不会自动创建 Release。
 

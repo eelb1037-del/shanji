@@ -13,8 +13,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: 安装数据格式校验依赖
+        run: npm ci --ignore-scripts
+
       - name: 数据层逻辑测试
         run: ./test.sh
+
+      - name: HarmonyOS 核心与跨平台数据格式测试
+        run: npm run test:harmony
 
       - name: 构建 闪记.app
         run: ./build.sh

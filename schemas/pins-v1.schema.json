@@ -1,0 +1,14 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/eelb1037/shanji/main/schemas/pins-v1.schema.json",
+  "title": "Shanji Vault .pins.json v1",
+  "type": "array",
+  "uniqueItems": true,
+  "items": {
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 128,
+    "pattern": "^[^/\\\\\\u0000]+$",
+    "not": { "enum": [".", ".."] }
+  }
+}

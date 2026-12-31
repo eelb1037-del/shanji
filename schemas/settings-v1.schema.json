@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/eelb1037/shanji/main/schemas/settings-v1.schema.json",
+  "title": "Shanji logical device settings v1",
+  "type": "object",
+  "required": ["schemaVersion", "theme", "fontSizePx", "lineHeightRatio"],
+  "additionalProperties": true,
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "theme": { "enum": ["paper", "clean", "sage", "mono"] },
+    "font": { "enum": ["rounded", "system", "serif", "mono"] },
+    "fontSizePx": { "type": "number", "minimum": 13, "maximum": 26 },
+    "lineHeightRatio": { "type": "number", "minimum": 1, "maximum": 2.5 },
+    "lastSelectedNoteId": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[^/\\\\\\u0000]+$",
+          "not": { "enum": [".", ".."] }
+        },
+        { "type": "null" }
+      ]
+    }
+  }
+}
