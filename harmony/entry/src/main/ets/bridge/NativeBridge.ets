@@ -250,15 +250,44 @@ export class NativeBridge {
 
   private writeBytesRaw(path: string, bytes: Uint8Array): void {
     this.mkdirp(this.parentDir(path));
-    const file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    // 先写同目录临时文件，再原子替换；任何一步失败都保留原文件。
+    const tempPath = path + '.tmp-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    let file: fs.File | null = null;
+    let renamed = false;
     try {
-      if (bytes.length > 0) {
-        const data = new Uint8Array(bytes.length);
-        data.set(bytes);
-        fs.writeSync(file.fd, data.buffer as ArrayBuffer);
+      file = fs.openSync(tempPath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      const data = new Uint8Array(bytes.length);
+      data.set(bytes);
+      let offset = 0;
+      while (offset < data.length) {
+        const end = Math.min(offset + 65536, data.length);
+        const chunk = data.slice(offset, end);
+        const written = fs.writeSync(file.fd, chunk.buffer as ArrayBuffer);
+        if (written <= 0) {
+          throw new Error('文件写入未完成');
+        }
+        offset += written;
       }
-    } finally {
+      fs.fsyncSync(file.fd);
       fs.closeSync(file);
+      file = null;
+      fs.renameSync(tempPath, path);
+      renamed = true;
+    } finally {
+      if (file !== null) {
+        try {
+          fs.closeSync(file);
+        } catch (err) {
+          // 保留原始异常
+        }
+      }
+      if (!renamed) {
+        try {
+          fs.unlinkSync(tempPath);
+        } catch (err) {
+          // 临时文件可能尚未创建
+        }
+      }
     }
   }
 

@@ -13,11 +13,21 @@ test('hidden 属性不会被 fatal/welcome 的 display:grid 覆盖', () => {
   assert.equal(html.includes('id="file-path"'), false);
 });
 
-test('原生空文件写入不调用 0 字节 writeSync，HAP 只自动加载/新建 txt', () => {
+test('原生文本写入使用临时文件、完整写入、fsync 和原子替换', () => {
+  const nativeSource = fs.readFileSync(new URL('../../../ets/bridge/NativeBridge.ets', root), 'utf8');
+  const writeBody = nativeSource.split('private writeBytesRaw')[1].split('private copyUriFile')[0];
+  assert.match(writeBody, /const tempPath = path \+ '\.tmp-'/);
+  assert.match(writeBody, /while \(offset < data\.length\)/);
+  assert.match(writeBody, /if \(written <= 0\)/);
+  assert.match(writeBody, /fs\.fsyncSync\(file\.fd\)/);
+  assert.match(writeBody, /fs\.renameSync\(tempPath, path\)/);
+  assert.match(writeBody, /if \(!renamed\)/);
+  assert.equal(writeBody.includes('fs.openSync(path,'), false);
+});
+
+test('HAP 只自动加载/新建 txt', () => {
   const nativeSource = fs.readFileSync(new URL('../../../ets/bridge/NativeBridge.ets', root), 'utf8');
   const app = fs.readFileSync(new URL('app.mjs', root), 'utf8');
-  assert.match(nativeSource, /if \(!text \|\| text\.length === 0\)/);
-  assert.match(nativeSource, /if \(bytes\.length > 0\)/);
   assert.match(nativeSource, /welcome\.txt/);
   assert.match(app, /note-\$\{Date\.now\(\)\.toString\(36\)\}\.txt/);
   assert.equal(app.includes('note-${Date.now().toString(36)}.md'), false);

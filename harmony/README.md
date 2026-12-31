@@ -38,6 +38,6 @@ hdc install -r harmony/dist/Shanji-0.3.5-debug-signed.hap
 ## 数据与安全
 
 - 笔记仅保存在应用沙箱，不需要账号、网络或第三方服务；
-- 原生桥接限制文件访问在应用沙箱内；
+- 原生桥接限制文件访问在应用沙箱内，正文和导入文本写入使用同目录唯一临时文件、完整写入、`fsyncSync` 与 `renameSync` 原子替换，失败时保留旧文件；
 - 页面禁止远程脚本和远程连接，Markdown 内嵌 HTML 默认转义，`javascript:` 等危险链接不会执行；
 - 本地图片通过 `/api/local/` 受控读取；外部 http/https/mailto 链接交给系统打开。
