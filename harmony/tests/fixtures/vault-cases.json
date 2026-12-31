@@ -1,0 +1,45 @@
+{
+  "notesDir": "/sandbox/files/shanji-data/notes",
+  "v0": {
+    "entries": [
+      { "name": "会议纪要.txt", "isFile": true, "mtimeMs": 1760000000001, "size": 18 },
+      { "name": "旧笔记.txt", "isFile": true, "mtimeMs": 1760000000002, "size": 9 },
+      { "name": "macOS 专用.md", "isFile": true, "mtimeMs": 1760000000003, "size": 12 },
+      { "name": ".shanji.json", "isFile": true, "mtimeMs": 0, "size": 0 },
+      { "name": "子目录.txt", "isFile": false, "mtimeMs": 0, "size": 0 }
+    ],
+    "legacyPins": [
+      "/sandbox/files/shanji-data/notes/旧笔记.txt",
+      "/sandbox/files/shanji-data/notes/旧笔记.txt",
+      "/outside/会议纪要.txt",
+      "/sandbox/files/shanji-data/notes/nested/不应导入.txt"
+    ]
+  },
+  "v1": {
+    "manifest": {
+      "schemaVersion": 1,
+      "syncHint": "保留这个未识别字段",
+      "notes": {
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV": {
+          "file": "人类可读的新名字.txt",
+          "createdAt": null,
+          "deviceHint": "保留条目扩展字段"
+        },
+        "mac-legacy": {
+          "file": "跨平台正文.md",
+          "createdAt": 1760000000000
+        }
+      }
+    },
+    "entries": [
+      { "name": "人类可读的新名字.txt", "isFile": true, "mtimeMs": 1760000000010, "size": 20 },
+      { "name": "跨平台正文.md", "isFile": true, "mtimeMs": 1760000000011, "size": 30 },
+      { "name": "未登记.txt", "isFile": true, "mtimeMs": 1760000000012, "size": 8 }
+    ],
+    "pinsText": "[\"/sandbox/files/shanji-data/notes/人类可读的新名字.txt\",\"01ARZ3NDEKTSV4RRFFQ69G5FAV\",\"/outside/no.txt\"]"
+  },
+  "collisionEntries": [
+    { "name": "冲突.md", "isFile": true },
+    { "name": "冲突.txt", "isFile": true }
+  ]
+}

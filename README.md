@@ -17,7 +17,7 @@
 2. 首次打开若提示无法验证开发者:右键 → 打开
 3. 允许访问「文稿」文件夹(笔记默认存在 `~/Documents/闪记/`)
 
-跨平台正文、稳定笔记 ID、置顶、历史和设置的 Shanji Vault v1 规范见 [`docs/data-format.md`](docs/data-format.md)，机器可读 Schema 与示例位于 `schemas/`。当前仅建立规范和测试，不会自动改写现有笔记。
+跨平台正文、稳定笔记 ID、置顶、历史和设置的 Shanji Vault v1 规范见 [`docs/data-format.md`](docs/data-format.md)，机器可读 Schema 与示例位于 `schemas/`。macOS 与 HAP 源码现已支持 v0/v1 双读和最小按需迁移：无清单的旧目录保持原文件名读取，只在元数据变更时生成/更新清单，不批量重写正文。具体验证边界与未完成功能见文档第 12 节。
 
 ## 运行
 
@@ -32,8 +32,9 @@ open build/闪记.app
 
 - 笔记:`~/Documents/闪记/*.md`(纯 Markdown 文件,任何编辑器都能打开;可在「外观与设置」里改到 iCloud Drive 目录实现多机同步)
 - 图片附件:`~/Documents/闪记/.assets/`(粘贴截图自动落盘并插入相对路径 Markdown)
-- 版本快照:`~/Documents/闪记/.history/<笔记名>/`(每条最多 20 份)
-- 置顶:`~/Documents/闪记/.pins.json`
+- Vault 清单:`~/Documents/闪记/.shanji.json`(按需生成，将稳定 `noteId` 映射到可变的 `.md` 文件名；没有它时仍按旧文件名读取)
+- 版本快照:`~/Documents/闪记/.history/<noteId>/`(每条最多 20 份；旧文件名 ID 保持不变)
+- 置顶:`~/Documents/闪记/.pins.json`(保存 `noteId`，不再在应用内重命名时改成文件名)
 - 临时覆盖目录?启动前设置环境变量 `SHANJI_DIR=/path/to/dir`
 
 ## 功能(对应竞品调研的 MVP 清单)

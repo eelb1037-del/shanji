@@ -1,5 +1,6 @@
 // 闪记 — 数据层
-// 每条笔记 = 文件夹里的一个 .md 文件;历史快照在 .history/<文件名>/ 下。
+// 每条笔记 = 文件夹里的一个 .md 文件；.shanji.json 将稳定 noteId 映射到 file。
+// 历史快照始终在 .history/<noteId>/ 下，应用内重命名不改变 noteId。
 // 设计原则(来自竞品调研):数据可迁出、标签扁平、搜索优先、零配置。
 
 import Foundation
@@ -166,7 +167,7 @@ func clockString(_ d: Date) -> String { clockFormatterStore.string(from: d) }
 // MARK: - 数据模型
 
 struct Note: Identifiable, Hashable {
-    var id: String          // 文件名(不含 .md)
+    var id: String          // 稳定 noteId；v0 暂时沿用文件名 stem，v1 与 file 解耦
     var url: URL
     var title: String
     var preview: String
@@ -228,7 +229,12 @@ final class NoteStore: ObservableObject {
     var trashHandler: ((URL) throws -> Void)?
     /// 保存失败弹窗开关(测试环境关掉,避免模态框卡住无头进程)
     var showsSaveFailureAlert = true
+    /// 测试可精确注入清单/置顶写失败；生产与未注入测试都使用 Swift 同目录原子替换。
+    var metadataWriteHandler: ((Data, URL) throws -> Void)?
     private var historyFolder: URL { folder.appendingPathComponent(".history", isDirectory: true) }
+    private var manifestURL: URL { folder.appendingPathComponent(".shanji.json") }
+    private var vaultManifest: VaultManifest?
+    private var manifestWriteBlocked = false
     private var contentCache: [String: String] = [:]
     private var fileMetaCache: [String: (Date, UInt64)] = [:]
     /// 各篇正文的小写副本。搜索每敲一键都要匹配全部正文:逐篇 lowercased() 一次之后复用,
@@ -249,6 +255,7 @@ final class NoteStore: ObservableObject {
     var changePollInterval: TimeInterval = 3
     private var pinnedIds: Set<String> = []
     private var didAlertSaveFailure = false
+    private var renameManifestFailure: String?
 
     static let customFolderKey = "shanji.customFolder"
     static let maxVersions = 20
@@ -308,7 +315,9 @@ final class NoteStore: ObservableObject {
         }
         // 目录建得出来也要读得进去:只有写权限的目录列不出文件,切过去看到的就是一片空白。先真的列一次
         do {
-            _ = try listNoteFiles(in: target)
+            let files = try listNoteFiles(in: target)
+            var manifest = try readManifest(in: target)
+            _ = try manifest.locate(files: files)
         } catch {
             saveStatus = "切换目录失败：\(error.localizedDescription)"
             return false
@@ -321,6 +330,8 @@ final class NoteStore: ObservableObject {
         folder = target
         defaults.set(target.path, forKey: Self.customFolderKey)
         pinnedIds = []
+        vaultManifest = nil
+        manifestWriteBlocked = false
         query = ""
         tagFilter = nil
         loadPins()
@@ -439,7 +450,8 @@ final class NoteStore: ObservableObject {
         var known: [String: (Date, UInt64)] = [:]
         known.reserveCapacity(notes.count)
         for note in notes {
-            if let meta = fileMetaCache[note.id] { known[note.id] = meta }
+            // 后台比对只关心文件增删改；file 与 noteId 解耦后统一用文件名做这个短生命周期索引。
+            if let meta = fileMetaCache[note.id] { known[note.url.lastPathComponent] = meta }
         }
         return known
     }
@@ -457,7 +469,7 @@ final class NoteStore: ObservableObject {
         for url in files where url.pathExtension == "md" {
             guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
                   let mtime = values.contentModificationDate else { continue }
-            meta[url.deletingPathExtension().lastPathComponent] = (mtime, UInt64(max(0, values.fileSize ?? 0)))
+            meta[url.lastPathComponent] = (mtime, UInt64(max(0, values.fileSize ?? 0)))
         }
         return meta
     }
@@ -475,25 +487,70 @@ final class NoteStore: ObservableObject {
 
     private var pinsURL: URL { folder.appendingPathComponent(".pins.json") }
 
+    private func readManifest(in folder: URL) throws -> VaultManifest {
+        let url = folder.appendingPathComponent(".shanji.json")
+        let data = FileManager.default.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil
+        return try VaultManifest(data: data)
+    }
+
+    private func writeMetadataAtomically(_ data: Data, to url: URL) throws {
+        if let metadataWriteHandler { try metadataWriteHandler(data, url) }
+        else { try data.write(to: url, options: .atomic) }
+    }
+
+    private func writeVaultManifest() throws {
+        guard !manifestWriteBlocked else { throw VaultFormatError.invalid("清单不可写，已停止 v0 降级覆盖") }
+        guard var manifest = vaultManifest else { throw VaultFormatError.invalid("Vault 清单尚未读取") }
+        let data = try manifest.serialized()
+        try writeMetadataAtomically(data, to: manifestURL)
+        manifest.markSaved()
+        vaultManifest = manifest
+    }
+
     private func loadPins() {
         if let data = try? Data(contentsOf: pinsURL),
            let arr = try? JSONDecoder().decode([String].self, from: data) {
-            pinnedIds = Set(arr)
+            pinnedIds = Set(arr.filter { VaultManifest.validId($0) })
         }
     }
 
-    private func savePins() {
+    @discardableResult
+    private func savePins() -> Bool {
         let arr = Array(pinnedIds).sorted()
-        if let data = try? JSONEncoder().encode(arr) {
-            try? data.write(to: pinsURL, options: .atomic)
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted]
+            var data = try encoder.encode(arr)
+            data.append(0x0A)
+            try writeMetadataAtomically(data, to: pinsURL)
+            return true
+        } catch {
+            saveStatus = "置顶保存失败：\(error.localizedDescription)"
+            return false
         }
     }
 
     func isPinned(_ id: String) -> Bool { pinnedIds.contains(id) }
 
     func togglePin(_ id: String) {
-        if pinnedIds.contains(id) { pinnedIds.remove(id) } else { pinnedIds.insert(id) }
-        savePins()
+        guard notes.contains(where: { $0.id == id }) else { return }
+        guard vaultManifest != nil, !manifestWriteBlocked else { saveStatus = "置顶保存失败：Vault 清单不可用"; return }
+        let wasPinned = pinnedIds.contains(id)
+        if wasPinned { pinnedIds.remove(id) } else { pinnedIds.insert(id) }
+        // 首次置顶也是一次按需元数据迁移：先固定 noteId，再原子写 pins。
+        do {
+            if vaultManifest?.formatVersion == 0 || vaultManifest?.needsWrite == true { try writeVaultManifest() }
+        } catch {
+            if wasPinned { pinnedIds.insert(id) } else { pinnedIds.remove(id) }
+            saveStatus = "置顶保存失败：\(error.localizedDescription)"
+            sortNotes()
+            return
+        }
+        guard savePins() else {
+            if wasPinned { pinnedIds.insert(id) } else { pinnedIds.remove(id) }
+            sortNotes()
+            return
+        }
         sortNotes()
     }
 
@@ -590,10 +647,17 @@ final class NoteStore: ObservableObject {
 
     func loadAll() {
         let mdFiles: [URL]
+        let diskURLs: [String: URL]
         do {
             mdFiles = try listNoteFiles(in: folder)
+            var manifest = try readManifest(in: folder)
+            diskURLs = try manifest.locate(files: mdFiles)
+            vaultManifest = manifest
+            manifestWriteBlocked = false
         } catch {
-            // 读不到就保持原来的列表不动,只说明原因。清空的话,一次读失败看起来就是「笔记全没了」
+            // 目录或清单读不到时保持旧列表；尤其不能把高版本/坏清单当 v0 后覆盖。
+            vaultManifest = nil
+            manifestWriteBlocked = true
             folderError = "读取笔记目录失败：\(error.localizedDescription)"
             return
         }
@@ -605,11 +669,11 @@ final class NoteStore: ObservableObject {
         lowercaseTitles = [:]
         lastQuery = ""
         list.reserveCapacity(mdFiles.count)
-        // 只看 .md:内部文件(.pins.json/.seeded)与 .history 目录天然不匹配;
-        // 不再用「点开头」当隐藏判据,否则「.config 备忘.md」这类笔记会消失
+        let idsByURL = Dictionary(uniqueKeysWithValues: diskURLs.map { ($0.value, $0.key) })
+        // macOS 只自动读取 .md；清单里的 .txt 会保留，但不会在本端展示或改写。
         readAsBatch(mdFiles) { coordinator, url in
+            guard let id = idsByURL[url] else { return }
             let content = try? readNoteFile(url, coordinator: coordinator)
-            let id = url.deletingPathExtension().lastPathComponent
             contentCache[id] = content
             let meta = fileMeta(url)
             if let meta { fileMetaCache[id] = meta }
@@ -712,7 +776,7 @@ final class NoteStore: ObservableObject {
         let date = mtime ?? (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? Date()
         return Note(id: id,
                     url: url,
-                    title: content == nil ? id : (title.isEmpty ? "新笔记" : title),
+                    title: content == nil ? url.deletingPathExtension().lastPathComponent : (title.isEmpty ? "新笔记" : title),
                     preview: previewLine(text),
                     tags: extractTags(from: text),
                     updatedAt: date,
@@ -866,21 +930,22 @@ final class NoteStore: ObservableObject {
         let currentCached = currentId.flatMap { contentCache[$0] }
         let hasUnsavedDraft = currentId != nil && currentCached != nil && draft != currentCached
 
-        let mdFiles: [URL]
+        let diskURLs: [String: URL]
         do {
-            // 列目录时一并预取修改时间和大小:后面 fileMeta 直接命中 URL 上的缓存,不必再逐个 stat
-            mdFiles = try listNoteFiles(in: folder)
+            // 列目录时一并预取修改时间和大小；再从清单（或 v0 stem）恢复稳定 noteId。
+            let mdFiles = try listNoteFiles(in: folder)
+            var manifest = try readManifest(in: folder)
+            diskURLs = try manifest.locate(files: mdFiles)
+            vaultManifest = manifest
+            manifestWriteBlocked = false
         } catch {
-            // 读不到目录不等于笔记都没了:什么都不动,只说明原因(动了的话整份列表会被清空)
+            // 读不到目录/清单不等于笔记都没了：保留界面和草稿，禁止按旧格式覆盖。
+            vaultManifest = nil
+            manifestWriteBlocked = true
             folderError = "读取笔记目录失败：\(error.localizedDescription)"
             return
         }
         if folderError != nil { folderError = nil }
-        var diskURLs: [String: URL] = [:]
-        diskURLs.reserveCapacity(mdFiles.count)
-        for url in mdFiles {
-            diskURLs[url.deletingPathExtension().lastPathComponent] = url
-        }
 
         var listChanged = false
         var currentDeletedExternally = false
@@ -908,7 +973,7 @@ final class NoteStore: ObservableObject {
             let meta = fileMeta(url)
             if let idx = index[id] {
                 let prev = fileMetaCache[id]
-                let changed = meta.map { m in prev.map { $0.0 != m.0 || $0.1 != m.1 } ?? true } ?? false
+                let changed = notes[idx].url != url || (meta.map { m in prev.map { $0.0 != m.0 || $0.1 != m.1 } ?? true } ?? false)
                 if changed {
                     let content = try? readNoteFile(url)
                     contentCache[id] = content
@@ -927,6 +992,7 @@ final class NoteStore: ObservableObject {
 
         // 3) 同步当前笔记的外部修改(本地无未保存草稿时)
         if let id = currentId, let url = diskURLs[id], !hasUnsavedDraft {
+            if let idx = notes.firstIndex(where: { $0.id == id }), notes[idx].url != url { notes[idx].url = url }
             if let disk = try? readNoteFile(url) {
                 if disk != currentCached {
                     draft = disk
@@ -996,22 +1062,42 @@ final class NoteStore: ObservableObject {
         }
     }
 
+    /// 选择人类可读文件 stem；稳定 noteId 与此无关，也不占用同名历史目录。
     private func unusedId(basedOn base: String) -> String {
         let fm = FileManager.default
-        var id = base
+        var stem = base
         var suffix = 2
-        while fm.fileExists(atPath: folder.appendingPathComponent(id + ".md").path)
-            || fm.fileExists(atPath: historyFolder.appendingPathComponent(id).path) {
-            id = "\(base)-\(suffix)"
+        func reserved(_ candidate: String) -> Bool {
+            let file = candidate + ".md"
+            return fm.fileExists(atPath: folder.appendingPathComponent(file).path)
+                || vaultManifest?.records.contains(where: { $0.value["file"] as? String == file }) == true
+        }
+        while reserved(stem) {
+            stem = "\(base)-\(suffix)"
             suffix += 1
         }
-        return id
+        return stem
     }
 
     private func createFile(content: String, base: String) throws {
-        let id = unusedId(basedOn: base)
-        let url = folder.appendingPathComponent(id + ".md")
+        guard var manifest = vaultManifest, !manifestWriteBlocked else {
+            throw VaultFormatError.invalid("Vault 清单不可用，拒绝在未读清单时新建")
+        }
+        let file = unusedId(basedOn: base) + ".md"
+        let id = try VaultManifest.allocateId(used: Set(manifest.records.keys))
+        let url = folder.appendingPathComponent(file)
+        // 新正文使用 withoutOverwriting；先落正文，再原子写清单。
         try Data(content.utf8).write(to: url, options: .withoutOverwriting)
+        let previous = manifest
+        do {
+            try manifest.register(id: id, file: file, createdAt: Int64(Date().timeIntervalSince1970 * 1000))
+            vaultManifest = manifest
+            try writeVaultManifest()
+        } catch {
+            vaultManifest = previous
+            // 保留未登记正文供下次扫描恢复；无法可靠证明并发者没有改写，故不冒然删除。
+            throw error
+        }
         updateNote(id: id, url: url, content: content)
         openNote(id)
     }
@@ -1077,6 +1163,13 @@ final class NoteStore: ObservableObject {
 
     private func writeCurrentNote(_ content: String, restoring: Bool) -> Bool {
         guard let note = currentNote, let old = contentCache[note.id] else { return false }
+        guard vaultManifest != nil, !manifestWriteBlocked else {
+            return reportSaveFailure("Vault 清单不可用，正文未写入", restoring: restoring)
+        }
+        guard let registeredFile = vaultManifest?.records[note.id]?["file"] as? String,
+              registeredFile == note.url.lastPathComponent else {
+            return reportSaveFailure("笔记的清单 ID 与文件映射已被外部改变，未覆盖正文", restoring: restoring)
+        }
         var snapshotFailed = false
         do {
             if try readNoteFile(note.url) != old {
@@ -1098,12 +1191,27 @@ final class NoteStore: ObservableObject {
         } catch {
             return reportSaveFailure(error.localizedDescription, restoring: restoring)
         }
+        contentCache[note.id] = content // renameIfNeeded 用最新正文推导人类可读文件名
+        let renamed = renameIfNeeded(id: note.id)
+        if let manifestFailure = renameManifestFailure {
+            contentCache[note.id] = old
+            if (try? readNoteFile(note.url)) == content { try? writeNoteFile(old, to: note.url) }
+            return reportSaveFailure("重命名或清单更新失败：\(manifestFailure)", restoring: restoring)
+        }
+        if renamed, vaultManifest?.needsWrite == true {
+            do {
+                try writeVaultManifest()
+            } catch {
+                // 正文和清单不是一个事务：清单失败时尽力恢复旧正文，并保留内存草稿。
+                contentCache[note.id] = old
+                if (try? readNoteFile(note.url)) == content { try? writeNoteFile(old, to: note.url) }
+                return reportSaveFailure("Vault 清单迁移失败：\(error.localizedDescription)", restoring: restoring)
+            }
+        }
         didAlertSaveFailure = false
         canSaveDraftCopy = false
         saveFailure = nil
-        contentCache[note.id] = content
         if draft != content { draft = content }
-        let renamed = renameIfNeeded(id: note.id)
         if let saved = currentNote {
             updateNote(id: saved.id, url: saved.url, content: content)
         }
@@ -1143,45 +1251,45 @@ final class NoteStore: ObservableObject {
         notes.sort { a, b in
             let pa = pinnedIds.contains(a.id), pb = pinnedIds.contains(b.id)
             if pa != pb { return pa }
-            return a.updatedAt > b.updatedAt
+            if a.updatedAt != b.updatedAt { return a.updatedAt > b.updatedAt }
+            return a.id < b.id
         }
         refreshDerivedState()
     }
 
-    /// 内容首次有标题时,把「未命名」文件改成标题名;之后文件名保持稳定
+    /// 首次有标题时只重命名 file。noteId、历史目录、置顶和 lastSelected 始终保持不变。
     private func renameIfNeeded(id: String) -> Bool {
-        guard let idx = notes.firstIndex(where: { $0.id == id }),
-              id.range(of: #"^未命名(?:-[0-9]+)?$"#, options: .regularExpression) != nil else { return true }
+        renameManifestFailure = nil
+        guard let idx = notes.firstIndex(where: { $0.id == id }) else { return true }
+        let currentStem = notes[idx].url.deletingPathExtension().lastPathComponent
+        guard currentStem.range(of: #"^未命名(?:-[0-9]+)?$"#, options: .regularExpression) != nil else { return true }
         let title = firstNonEmptyLine(contentCache[id] ?? "")
         let base = slug(title)
-        guard !title.isEmpty, base != id else { return true }
+        guard !title.isEmpty, base != currentStem else { return true }
+        guard var manifest = vaultManifest, !manifestWriteBlocked else {
+            renameManifestFailure = "Vault 清单不可用"
+            return false
+        }
         let fm = FileManager.default
         let target = unusedId(basedOn: base)
         let url = folder.appendingPathComponent(target + ".md")
-        let previousHistory = historyFolder.appendingPathComponent(id, isDirectory: true)
-        let nextHistory = historyFolder.appendingPathComponent(target, isDirectory: true)
-        var historyMoved = false
+        let previous = manifest
+        let oldURL = notes[idx].url
         do {
-            if fm.fileExists(atPath: previousHistory.path) {
-                guard isDirectory(historyFolder), isDirectory(previousHistory) else { return false }
-                try fm.moveItem(at: previousHistory, to: nextHistory)
-                historyMoved = true
-            }
-            try fm.moveItem(at: notes[idx].url, to: url)
+            try manifest.setFile(id: id, file: url.lastPathComponent)
+            try fm.moveItem(at: oldURL, to: url) // 先完成正文文件变更，再原子写清单
+            vaultManifest = manifest
+            try writeVaultManifest()
         } catch {
-            if historyMoved { try? fm.moveItem(at: nextHistory, to: previousHistory) }
+            vaultManifest = previous
+            if fm.fileExists(atPath: url.path), !fm.fileExists(atPath: oldURL.path) {
+                try? fm.moveItem(at: url, to: oldURL)
+            }
+            // 文件移动冲突与清单写失败都报告为未完成；writeCurrentNote 会保留草稿。
+            renameManifestFailure = error.localizedDescription
             return false
         }
-        contentCache[target] = contentCache[id]
-        contentCache.removeValue(forKey: id)
-        fileMetaCache[target] = fileMetaCache[id]
-        fileMetaCache.removeValue(forKey: id)
-        notes[idx].id = target
         notes[idx].url = url
-        // 置顶 id 跟随改名
-        if pinnedIds.remove(id) != nil { pinnedIds.insert(target); savePins() }
-        if selectedId == id { selectedId = target }
-        defaults.set(target, forKey: "shanji.lastSelected")
         return true
     }
 
@@ -1287,15 +1395,12 @@ final class NoteStore: ObservableObject {
     /// 删除指定的那一条。target 用确认对话框上写的那条笔记的 id:目标要在保存之前定下来,
     /// 见 flushPendingSave(syncExternal:)
     func delete(id target: String) {
-        let selectionBefore = selectedId
         guard flushPendingSave(syncExternal: false) else { return }
-        let id: String
-        if notes.contains(where: { $0.id == target }) {
-            id = target
-        } else if selectionBefore == target, let renamed = selectedId, notes.contains(where: { $0.id == renamed }) {
-            id = renamed   // 刚才保存时「未命名」被改成了标题名:同一条笔记换了 id。没做同步,选中项只会因它而变
-        } else {
-            return         // 已经不在列表里了
+        guard notes.contains(where: { $0.id == target }) else { return }
+        let id = target
+        guard vaultManifest != nil, !manifestWriteBlocked else {
+            saveStatus = "删除失败：Vault 清单不可用"
+            return
         }
         guard let idx = notes.firstIndex(where: { $0.id == id }) else { return }
         let url = notes[idx].url
@@ -1316,15 +1421,34 @@ final class NoteStore: ObservableObject {
         if isDirectory(historyFolder), FileManager.default.fileExists(atPath: history.path) {
             do { try trash(history) } catch { historyTrashed = false }
         }
+        var metadataFailures: [String] = []
+        if var manifest = vaultManifest {
+            let previous = manifest
+            manifest.remove(id: id)
+            vaultManifest = manifest
+            if previous.formatVersion == 1 {
+                do { try writeVaultManifest() } catch {
+                    vaultManifest = previous
+                    metadataFailures.append("正文已移到废纸篓，但清单更新失败：\(error.localizedDescription)")
+                }
+            }
+        }
         contentCache.removeValue(forKey: id)
         fileMetaCache.removeValue(forKey: id)
         notes.remove(at: idx)
-        if pinnedIds.remove(id) != nil { savePins() }
+        if pinnedIds.remove(id) != nil, !savePins() {
+            pinnedIds.insert(id) // 与仍在磁盘上的旧 pins 保持一致；不存在的 ID 会在读取时忽略
+            metadataFailures.append("置顶更新失败")
+        }
         refreshDerivedState()
         // 删的不是当前笔记时(右键菜单删别的条目)保持选中不变
         if selectedId == id { openNote(notes.first?.id) }
         validateTagFilter()
-        if !historyTrashed { saveStatus = "正文已移到废纸篓 · 历史快照仍保留在原目录" }
+        if !metadataFailures.isEmpty {
+            saveStatus = metadataFailures.joined(separator: "；")
+        } else if !historyTrashed {
+            saveStatus = "正文已移到废纸篓 · 历史快照仍保留在原目录"
+        }
     }
 
     private func seedWelcomeIfNeeded() {
@@ -1333,6 +1457,7 @@ final class NoteStore: ObservableObject {
         let marker = folder.appendingPathComponent(".seeded")
         // 目录读不了时不知道里面有没有笔记:不写欢迎笔记,也不写标记
         guard let mdFiles = try? listNoteFiles(in: folder) else { return }
+        guard vaultManifest != nil, !manifestWriteBlocked else { return }
         guard !FileManager.default.fileExists(atPath: marker.path) else { return }
         if !mdFiles.isEmpty {
             try? Data().write(to: marker, options: .withoutOverwriting)
@@ -1353,7 +1478,7 @@ final class NoteStore: ObservableObject {
         删掉这条,从空白开始。
         """
         do {
-            try Data(welcome.utf8).write(to: folder.appendingPathComponent("欢迎使用闪记.md"), options: .withoutOverwriting)
+            try createFile(content: welcome, base: "欢迎使用闪记")
             try Data().write(to: marker, options: .withoutOverwriting)
         } catch {
             // 若目录暂时不可写，下次启动会再试。

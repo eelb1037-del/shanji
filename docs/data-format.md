@@ -2,7 +2,7 @@
 
 本文档定义 macOS Swift 与 HarmonyOS HAP 的笔记、元数据、置顶、历史和设备设置格式。机器可读 Schema 位于 `schemas/`，示例位于 `schemas/examples/`。
 
-> 当前磁盘数据仍为 **v0（没有 `.shanji.json` 和 `schemaVersion`）**。本阶段只建立规范、示例和自动校验，不批量重命名、不删除 `.txt`、不改写现有笔记。代码完成双读与迁移前，不得直接按 v1 覆盖旧数据。
+> **实施状态：双读与最小按需迁移源码已接入。** 没有 `.shanji.json` 时仍按 v0 读取；只在新建、导入、重命名、保存、置顶或删除等实际需要更新元数据时生成/更新 v1 清单，不批量重命名、不删除 `.txt`、不批量改写现有笔记的换行。高版本或无法解析的清单不会按 v0 覆盖。两端运行验证范围见第 12 节；不得把源码接入等同于所有设备测试已完成。
 
 ## 1. 核心原则
 
@@ -194,13 +194,27 @@ v1 实现必须满足：
 6. 迁移清单使用原子写；失败时继续只读兼容，不删除旧文件。
 7. 后续保存按需写 v1，不做一次性批量重写正文或换行。
 
-## 12. 实施顺序
+## 12. 实施状态与剩余工作
 
-1. **当前阶段**：规范、JSON Schema、示例和自动测试，不改用户数据。
-2. 共同 golden fixtures：中文标题、空正文、CR/LF、代码中的标签、旧 `.txt`、旧置顶、冲突 ID、20/21 份历史。
-3. HAP 原子写和保存失败传播已实现；下一步引入清单与稳定 ID。
-4. macOS 将 `Note.id` 与文件 URL 解耦，读取清单并保留旧格式。
-5. 最后统一标题、标签、排序、删除恢复和设置映射。
+### 已实现的源码
+
+1. `harmony/entry/src/main/resources/rawfile/www/vault.mjs`：共享纯逻辑 v0 扫描、v1 清单恢复、稳定 ULID、ID/file 分离、未登记正文接管、旧置顶绝对路径转换及确定性 JSON 序列化。`harmony/tests/fixtures/vault-cases.json` 和 `vault.test.mjs` 覆盖中文旧文件、跨平台记录、冲突 ID、库外置顶路径、未知字段保留和高版本拒绝降级。
+2. HAP `app.mjs` 已使用上述清单与 ID；`.txt` 自动加载/新建/导入约束不变。旧 `localStorage` 置顶转换成 `noteId`，`.pins.json` 与 `.shanji.json` 都走 `NativeBridge.writeText` 的原生原子写；失败不会显示成功。导入和文件关联正文先复制进正式 `.txt` 笔记库再登记 ID，不再直接编辑 `imports/` 临时文件。
+3. macOS `VaultFormat.swift` 与 `NoteStore.swift` 已接入相同的目录/清单语义。`Note.id`、`.history/<noteId>`、`.pins.json` 和 `shanji.lastSelected` 使用同一个稳定 ID；应用内首次按标题重命名只更新清单 `file`。新笔记分配 ULID，但 `.md` 文件名仍可为人类可读标题。清单和置顶采用 Swift 原子写。
+4. `sortNotes` 的相同 mtime 次级排序改为 `noteId` 升序，HAP 不再以绝对路径作为置顶键。
+
+### 验证边界
+
+- `npm run test:harmony` 可直接验证共享模块、schemas 和 HAP 静态约束；这是当前迁移逻辑的自动回归入口。
+- `test.swift` 已加入 v0/v1、稳定 ID、历史、跨平台记录、高版本保护等 macOS CI 用例，应用和 benchmark 的编译源列表也已包含 `VaultFormat.swift`。**在不能运行 `swiftc` 的非 macOS 环境，不得把这些用例标记为通过；必须在 macOS CI 运行 `./test.sh` 和正常构建。**
+- HAP 尚需 HarmonyOS 构建及真机/模拟器 UI 回归，重点覆盖清单或置顶写失败、首次迁移、文件关联导入与重启后的 lastSelected。
+
+### 尚未统一/不在本次最小迁移内
+
+1. 更完整的共同 golden fixtures（空正文、CR/LF、代码标签、20/21 份历史）仍需继续补充。
+2. 两端标题清理、标签模型与大小写规则尚未完全统一；不会因此在清单中虚构派生字段。
+3. HAP 历史、删除恢复及 macOS/HAP 全部设备设置 Schema 映射尚未实现。
+4. 外部工具绕过清单直接改名时，无法普遍安全推断新旧文件是否为同一逻辑笔记；本次只保证**应用内**重命名不改变 ID。
 
 ## 13. 校验
 

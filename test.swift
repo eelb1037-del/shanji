@@ -91,8 +91,8 @@ struct RunTests {
         store.showsSaveFailureAlert = false
         check(store.notes.count == 1 && firstNonEmptyLine(store.draft) == "欢迎使用闪记",
               "首启种子笔记")
-        store.createNote()
-        check(store.notes.count == 2 && store.draft.isEmpty,
+        let createdSecondNote = store.createNote()
+        check(createdSecondNote && store.notes.count == 2 && store.draft.isEmpty,
               "新建笔记")
         store.draft = "会议纪要 #工作\n下周三评审"
         store.saveNow(id: store.selectedId!)
@@ -106,8 +106,8 @@ struct RunTests {
         check(store2.notes.count == 2, "重启后加载")
         check(store2.notes.contains { $0.title == "会议纪要 #工作" && $0.tags == ["工作"] },
               "标题与标签恢复")
-        check(store2.notes.contains { $0.id.hasPrefix("会议纪要") },
-              "文件自动按标题命名")
+        check(store2.notes.contains { $0.url.deletingPathExtension().lastPathComponent.hasPrefix("会议纪要") },
+              "文件自动按标题命名，noteId 不随 file 改名")
 
         // 4) 搜索与标签过滤
         store2.query = "评审"
@@ -132,7 +132,7 @@ struct RunTests {
         check(store2.notes.count == before - 1 && store2.selectedId != nil,
               "删除后自动选中")
 
-        // 7) 置顶:切换 / 排序 / 持久化(置顶 id 跟随文件改名)
+        // 7) 置顶:切换 / 排序 / 持久化(使用稳定 noteId，不随 file 改名)
         store2.createNote()
         store2.draft = "待办事项 #todo\n买牛奶"
         store2.saveNow(id: store2.selectedId!)
@@ -183,7 +183,7 @@ struct RunTests {
         store3.saveNow(id: store3.selectedId!)
         let store4 = NoteStore(directory: dir, defaults: defaults)
         store4.showsSaveFailureAlert = false
-        check(store4.notes.contains { $0.id.hasPrefix("config 备忘") },
+        check(store4.notes.contains { $0.url.deletingPathExtension().lastPathComponent.hasPrefix("config 备忘") },
               "回归#5:点开头标题可见(已去前导点)")
 
         // 12) 回归:标签过滤残留自动解除(#6)
@@ -205,7 +205,7 @@ struct RunTests {
 
         // 14) 回归:外部编辑被吸收而不被覆盖(#3)
         let extId = store4.notes.first!.id
-        let extURL = dir.appendingPathComponent(extId + ".md")
+        let extURL = require(store4.notes.first { $0.id == extId }?.url, "外部编辑笔记的文件 URL")
         try? "外部编辑器改的内容".write(to: extURL, atomically: true, encoding: .utf8)
         store4.draft = store4.draft   // 不动草稿
         store4.syncExternalEdits()
@@ -282,34 +282,38 @@ struct RunTests {
         store5.showsSaveFailureAlert = false
         store5.select("未命名")
         store5.draft = "正式标题\n新正文 #仅此标签"
-        check(store5.flushPendingSave() && store5.selectedId == "正式标题" &&
-              store5.historyEntries(id: "正式标题").map(\.content) == ["旧正文"] &&
-              store5.historyEntries(id: "未命名").isEmpty,
-              "首次改名时历史跟随正文")
-        let noteURL = library.appendingPathComponent("正式标题.md")
-        let historyURL = library.appendingPathComponent(".history/正式标题")
+        check(store5.flushPendingSave() && store5.selectedId == "未命名" &&
+              store5.currentNote?.url.lastPathComponent == "正式标题.md" &&
+              store5.historyEntries(id: "未命名").map(\.content) == ["旧正文"] &&
+              store5.historyEntries(id: "正式标题").isEmpty,
+              "首次改名只更新 file，noteId 与历史保持稳定")
+        let noteURL = require(store5.currentNote?.url, "改名后的正文 URL")
+        let historyURL = library.appendingPathComponent(".history/未命名")
         let historyAside = isolated.appendingPathComponent("history-original")
-        let entry = require(store5.historyEntries(id: "正式标题").first, "改名后的笔记历史")
+        let entry = require(store5.historyEntries(id: "未命名").first, "改名后的笔记历史")
         try! fm.moveItem(at: historyURL, to: historyAside)
         try! Data().write(to: historyURL)
         store5.draft = "还没保存的草稿"
-        check(!store5.restore(entry, noteId: "正式标题") &&
+        check(!store5.restore(entry, noteId: "未命名") &&
               store5.draft == "还没保存的草稿" &&
               (try? String(contentsOf: noteURL, encoding: .utf8)) == "正式标题\n新正文 #仅此标签",
               "快照写入失败时，恢复保留磁盘版本和草稿")
         try! fm.removeItem(at: historyURL)
         try! fm.moveItem(at: historyAside, to: historyURL)
         store5.tagFilter = "仅此标签"
-        check(store5.restore(entry, noteId: "正式标题") && store5.draft == "旧正文" &&
-              store5.historyEntries(id: "正式标题").contains { $0.content == "还没保存的草稿" } &&
-              store5.historyEntries(id: "正式标题").contains { $0.content == "正式标题\n新正文 #仅此标签" },
+        check(store5.restore(entry, noteId: "未命名") && store5.draft == "旧正文" &&
+              store5.historyEntries(id: "未命名").contains { $0.content == "还没保存的草稿" } &&
+              store5.historyEntries(id: "未命名").contains { $0.content == "正式标题\n新正文 #仅此标签" },
               "恢复成功时，未保存草稿和磁盘版本都进入历史")
         check(store5.tagFilter == nil, "正文失去最后一个标签后自动解除筛选")
         store5.select("UTF-16")
         check(!store5.isCurrentNoteEditable, "无法解码的 Markdown 以只读状态打开")
-        check(store5.createNote() && store5.selectedId == "未命名" &&
-              store5.historyEntries(id: "未命名").isEmpty && (try? Data(contentsOf: encoded)) == originalBytes,
-              "新建保留无法解码的原文件，新笔记也不继承旧快照")
+        let oldHistoryCount = store5.historyEntries(id: "未命名").count
+        check(store5.createNote() && store5.selectedId != "未命名" &&
+              store5.historyEntries(id: store5.selectedId!).isEmpty &&
+              store5.historyEntries(id: "未命名").count == oldHistoryCount &&
+              (try? Data(contentsOf: encoded)) == originalBytes,
+              "新建保留无法解码的原文件，新稳定 ID 也不继承旧快照")
 
         let unrelated = isolated.appendingPathComponent("outside.md")
         try! "目录外的测试内容".write(to: unrelated, atomically: true, encoding: .utf8)
@@ -321,7 +325,7 @@ struct RunTests {
         try! fm.createDirectory(at: attachments, withIntermediateDirectories: false)
         try! Data([42]).write(to: attachments.appendingPathComponent("trace.zip"))
         try! Data([42]).write(to: library.appendingPathComponent("闪记备份-old-marker.zip"))
-        store5.togglePin("正式标题")
+        store5.togglePin("未命名")
         let backupsCreated = store5.exportBackupSync(to: backup) && store5.exportBackupSync(to: backup)
         let listZip = Process()
         let output = Pipe()
@@ -557,8 +561,9 @@ struct RunTests {
         drift.trashHandler = { url in trashedFiles.append(url.lastPathComponent); try fm.removeItem(at: url) }
         drift.createNote(titled: "甲")
         drift.createNote(titled: "乙")
-        check(drift.selectedId == "乙" && fm.fileExists(atPath: driftDir.appendingPathComponent("甲.md").path), "删除:准备工作(选中「乙」)")
-        try! fm.removeItem(at: driftDir.appendingPathComponent("乙.md"))
+        let driftBURL = require(drift.currentNote?.url, "删除测试的乙文件 URL")
+        check(drift.currentNote?.title == "乙" && fm.fileExists(atPath: driftDir.appendingPathComponent("甲.md").path), "删除:准备工作(选中「乙」)")
+        try! fm.removeItem(at: driftBURL)
         drift.deleteSelected()
         check(trashedFiles.isEmpty && fm.fileExists(atPath: driftDir.appendingPathComponent("甲.md").path),
               "删除:选中的笔记已被外部删掉时,不动别的笔记")
@@ -951,12 +956,14 @@ struct RunTests {
             s.draft = "周会记录\n第一条"
             let saved = s.flushPendingSave()
             let renamedId = s.selectedId
+            let renamedFile = s.currentNote?.url.deletingPathExtension().lastPathComponent
             let afterRename = s.editorSessionID
             _ = s.select("已有")
             let afterSelect = s.editorSessionID
-            check(afterCreate > beforeCreate && initialId == "未命名" && saved
-                  && renamedId == "周会记录" && afterRename == afterCreate && afterSelect > afterRename,
-                  "编辑器会话:新建和切笔记递增 editorSessionID,首次保存改名保持不变")
+            check(afterCreate > beforeCreate && initialId != "已有" && saved
+                  && renamedId == initialId && renamedFile == "周会记录"
+                  && afterRename == afterCreate && afterSelect > afterRename,
+                  "编辑器会话:新建和切笔记递增 editorSessionID,首次保存只改 file 不改 noteId")
         }
 
         // 26) syncExternalEdits 在当前笔记仅 mtime 变动时刷新 fileMetaCache,避免定时比对死循环(v0.3.5)
@@ -997,6 +1004,115 @@ struct RunTests {
             check(switched && s.folder == dirB.standardizedFileURL && s.notes.map(\.id) == ["新"]
                   && s.selectedId == "新" && s.folderError == nil,
                   "切换目录:开启定时同步期间切目录,新目录状态不受旧目录干扰")
+        }
+
+        // 28) Shanji Vault v0/v1 双读与最小按需迁移（由 test.sh 在 macOS 执行）
+        do {
+            let vaultDir = dir.appendingPathComponent("vault-v0-v1", isDirectory: true)
+            try! fm.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+            try! "旧标题\n旧正文".write(to: vaultDir.appendingPathComponent("旧笔记.md"), atomically: true, encoding: .utf8)
+            try! "改名前旧正文".write(to: vaultDir.appendingPathComponent("未命名.md"), atomically: true, encoding: .utf8)
+            try! Data("[\"旧笔记\",\"未命名\"]\n".utf8).write(to: vaultDir.appendingPathComponent(".pins.json"))
+            try! Data().write(to: vaultDir.appendingPathComponent(".seeded"))
+            let vaultDefaults = MemoryDefaults()
+            let before = NoteStore(directory: vaultDir, defaults: vaultDefaults)
+            before.showsSaveFailureAlert = false
+            let manifestURL = vaultDir.appendingPathComponent(".shanji.json")
+            check(!fm.fileExists(atPath: manifestURL.path)
+                  && Set(before.notes.map(\.id)) == Set(["旧笔记", "未命名"]),
+                  "Vault v0:无清单按文件名 stem 读取且启动不迁移")
+            _ = before.select("未命名")
+            let stableId = require(before.selectedId, "v0 未命名笔记 stableId")
+            before.draft = "稳定标题\n改名后的正文"
+            before.metadataWriteHandler = { data, url in
+                if url.lastPathComponent == ".shanji.json" { throw NSError(domain: "test", code: 91) }
+                try data.write(to: url, options: .atomic)
+            }
+            let injectedManifestFailure = before.saveNow(id: stableId)
+            check(!injectedManifestFailure && before.selectedId == stableId
+                  && before.saveStatus.hasPrefix("保存失败") && before.canSaveDraftCopy
+                  && !fm.fileExists(atPath: manifestURL.path)
+                  && !fm.fileExists(atPath: vaultDir.appendingPathComponent("稳定标题.md").path)
+                  && (try? String(contentsOf: vaultDir.appendingPathComponent("未命名.md"), encoding: .utf8)) == "改名前旧正文",
+                  "Vault 原子写:清单失败不报告成功，并回滚正文与文件移动")
+            before.metadataWriteHandler = nil
+            check(before.saveNow(id: stableId) && before.selectedId == stableId
+                  && before.currentNote?.url.lastPathComponent == "稳定标题.md"
+                  && before.historyEntries(id: stableId).map(\.content) == ["改名前旧正文"]
+                  && before.isPinned(stableId)
+                  && vaultDefaults.string(forKey: "shanji.lastSelected") == stableId,
+                  "Vault 迁移:应用内改名只更新 file，ID、历史与 lastSelected 不变")
+
+            var root = try! JSONSerialization.jsonObject(with: try! Data(contentsOf: manifestURL)) as! [String: Any]
+            var entries = root["notes"] as! [String: Any]
+            let stableEntry = entries[stableId] as! [String: Any]
+            let legacyEntry = entries["旧笔记"] as! [String: Any]
+            check(root["schemaVersion"] as? Int == 1 && stableEntry["file"] as? String == "稳定标题.md"
+                  && stableEntry["createdAt"] is NSNull && legacyEntry["createdAt"] is NSNull,
+                  "Vault 迁移:按需原子生成 v1，未知创建时间写 null")
+
+            before.metadataWriteHandler = { data, url in
+                if url.lastPathComponent == ".pins.json" { throw NSError(domain: "test", code: 92) }
+                try data.write(to: url, options: .atomic)
+            }
+            before.togglePin(stableId)
+            check(before.isPinned(stableId) && before.saveStatus.hasPrefix("置顶保存失败"),
+                  "Vault 原子写:置顶失败不报告成功，并恢复内存 pin 状态")
+            before.metadataWriteHandler = nil
+
+            // 另一平台的合法记录和未识别字段在 macOS 后续清单写回中必须保留。
+            root["futureHint"] = "preserve me"
+            entries["hap-legacy"] = ["file": "鸿蒙正文.txt", "createdAt": NSNull(), "custom": 42]
+            root["notes"] = entries
+            try! JSONSerialization.data(withJSONObject: root).write(to: manifestURL, options: .atomic)
+            try! "外部恢复\n正文".write(to: vaultDir.appendingPathComponent("未登记.md"), atomically: true, encoding: .utf8)
+            let after = NoteStore(directory: vaultDir, defaults: vaultDefaults)
+            after.showsSaveFailureAlert = false
+            check(after.selectedId == stableId && after.currentNote?.url.lastPathComponent == "稳定标题.md"
+                  && after.isPinned("旧笔记") && after.isPinned(stableId)
+                  && after.notes.contains { $0.id == "未登记" },
+                  "Vault v1:重启按 ID 恢复 file、lastSelected、pins，并扫描未登记正文")
+            _ = after.select("旧笔记")
+            after.draft = "旧标题\n触发清单写回"
+            check(after.saveNow(id: "旧笔记"), "Vault v1:正文保存成功")
+            let rewritten = try! JSONSerialization.jsonObject(with: try! Data(contentsOf: manifestURL)) as! [String: Any]
+            let rewrittenEntries = rewritten["notes"] as! [String: Any]
+            let hapEntry = rewrittenEntries["hap-legacy"] as! [String: Any]
+            check(rewritten["futureHint"] as? String == "preserve me"
+                  && hapEntry["file"] as? String == "鸿蒙正文.txt" && hapEntry["custom"] as? Int == 42
+                  && rewrittenEntries[stableId] != nil && rewrittenEntries["未登记"] != nil,
+                  "Vault v1:macOS 写回保留 HAP 记录、未知字段和恢复条目")
+
+            let futureDir = dir.appendingPathComponent("vault-future", isDirectory: true)
+            try! fm.createDirectory(at: futureDir, withIntermediateDirectories: true)
+            let bodyURL = futureDir.appendingPathComponent("仍有正文.md")
+            try! "不得覆盖".write(to: bodyURL, atomically: true, encoding: .utf8)
+            let futureManifest = futureDir.appendingPathComponent(".shanji.json")
+            let futureBytes = Data("{\"schemaVersion\":2,\"notes\":{}}\n".utf8)
+            try! futureBytes.write(to: futureManifest)
+            let future = NoteStore(directory: futureDir, defaults: MemoryDefaults())
+            future.showsSaveFailureAlert = false
+            check(future.notes.isEmpty && !future.createNote()
+                  && (try? Data(contentsOf: futureManifest)) == futureBytes
+                  && (try? String(contentsOf: bodyURL, encoding: .utf8)) == "不得覆盖",
+                  "Vault:高版本清单不按 v0 打开或覆盖")
+
+            let booleanManifest = Data("{\"schemaVersion\":true,\"notes\":{}}\n".utf8)
+            check((try? VaultManifest(data: booleanManifest)) == nil,
+                  "Vault:JSON true 不会按数字 1 接受")
+            let numericManifest = Data("{\"schemaVersion\":1,\"notes\":{}}\n".utf8)
+            check((try? VaultManifest(data: numericManifest)) != nil,
+                  "Vault:NSNumber 数字 1 不会被误判为 Bool")
+
+            var conflict = try! VaultManifest(data: nil)
+            _ = try! conflict.locate(files: [
+                vaultDir.appendingPathComponent("冲突.md"), vaultDir.appendingPathComponent("冲突.txt"),
+            ], generator: { "另配稳定ID" })
+            let conflictJSON = try! JSONSerialization.jsonObject(with: try! conflict.serialized()) as! [String: Any]
+            let conflictNotes = conflictJSON["notes"] as! [String: Any]
+            check((conflictNotes["冲突"] as! [String: Any])["file"] as? String == "冲突.md"
+                  && (conflictNotes["另配稳定ID"] as! [String: Any])["file"] as? String == "冲突.txt",
+                  "Vault:v0 legacy ID 冲突保留两个文件记录")
         }
 
         if failures.isEmpty {

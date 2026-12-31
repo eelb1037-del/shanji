@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 mkdir -p build-test
-swiftc -swift-version 5 NoteStore.swift EditorStyle.swift NoteEditor.swift test.swift -o build-test/run-tests
+swiftc -swift-version 5 VaultFormat.swift NoteStore.swift EditorStyle.swift NoteEditor.swift test.swift -o build-test/run-tests
 ./build-test/run-tests
 
 # 应用入口(main.swift、Snapshot.swift)不在上面的测试编译里。按 build.sh 相同的参数做一遍类型检查,

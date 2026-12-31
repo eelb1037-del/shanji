@@ -1,6 +1,10 @@
 import {
   baseName, noteTitle, noteSnippet, noteMatches, sortNotes, markdownToHtml,
 } from './core.mjs';
+import {
+  MANIFEST_FILE, PINS_FILE, resolveVault, serializeManifest, markManifestSaved,
+  allocateNoteId, registerVaultNote, unregisterVaultNote, migrateLegacyPins, serializePins,
+} from './vault.mjs';
 
 const N = window.shanjiNative;
 const $ = (id) => document.getElementById(id);
@@ -10,6 +14,8 @@ const state = {
   env: null,
   notesDir: '',
   notes: [],
+  vault: null,
+  legacyPins: [],
   current: null,
   content: '',
   dirty: false,
@@ -62,6 +68,44 @@ function normalizePath(path) {
   }
   return '/' + out.join('/');
 }
+function notePath(file) {
+  return `${state.notesDir.replace(/\/+$/, '')}/${file}`;
+}
+function readOptionalText(path) {
+  const st = requireOk(native('stat', path));
+  if (!st.exists) return null;
+  return requireOk(native('readText', path)).content || '';
+}
+function persistManifest() {
+  if (!state.vault) throw new Error('Vault 尚未初始化');
+  // writeText 在 NativeBridge 中采用同目录临时文件、完整写入、fsync 和原子替换。
+  requireOk(native('writeText', notePath(MANIFEST_FILE), serializeManifest(state.vault)));
+  markManifestSaved(state.vault);
+}
+function persistPins(nextPins) {
+  if (!state.vault) throw new Error('Vault 尚未初始化');
+  // 先将可能随机恢复的 ID 固定到清单，避免写出只存在于本次内存中的置顶 ID。
+  if (state.vault.formatVersion === 0 || state.vault.dirty) persistManifest();
+  requireOk(native('writeText', notePath(PINS_FILE), serializePins(nextPins, state.notes)));
+  state.pins = new Set(nextPins);
+  try { localStorage.removeItem(PINS_KEY); } catch {}
+  state.legacyPins = [];
+}
+function unusedNoteFile(preferred) {
+  const original = baseName(preferred).replace(/[\/\\\0]/g, '_');
+  const stem = original.replace(/\.txt$/i, '') || 'note';
+  const used = new Set([
+    ...state.notes.map((note) => note.file || note.name),
+    ...Object.values(state.vault?.records || {}).map((record) => record.file),
+  ]);
+  let file = `${stem}.txt`;
+  let suffix = 2;
+  while (used.has(file) || requireOk(native('stat', notePath(file))).exists) {
+    file = `${stem}-${suffix}.txt`;
+    suffix += 1;
+  }
+  return file;
+}
 function localResource(src) {
   const raw = String(src || '').trim();
   if (!raw || raw.startsWith('#')) return '';
@@ -76,13 +120,13 @@ function loadConfig() {
     const raw = JSON.parse(localStorage.getItem(CONFIG_KEY) || '{}');
     if (raw && typeof raw === 'object') Object.assign(state.config, raw);
   } catch {}
-  try { state.pins = new Set(JSON.parse(localStorage.getItem(PINS_KEY) || '[]')); } catch { state.pins = new Set(); }
+  try {
+    const pins = JSON.parse(localStorage.getItem(PINS_KEY) || '[]');
+    state.legacyPins = Array.isArray(pins) ? pins : [];
+  } catch { state.legacyPins = []; }
 }
 function saveConfig() {
-  try {
-    localStorage.setItem(CONFIG_KEY, JSON.stringify(state.config));
-    localStorage.setItem(PINS_KEY, JSON.stringify([...state.pins]));
-  } catch {}
+  try { localStorage.setItem(CONFIG_KEY, JSON.stringify(state.config)); } catch {}
 }
 function applyConfig() {
   document.documentElement.dataset.theme = state.config.theme;
@@ -104,12 +148,12 @@ function renderList() {
   $('note-count').textContent = `${state.notes.length} 篇笔记`;
   for (const note of notes) {
     const item = document.createElement('div');
-    item.className = 'note-item' + (state.current?.path === note.path ? ' active' : '');
-    item.addEventListener('click', () => openNote(note.path));
+    item.className = 'note-item' + (state.current?.id === note.id ? ' active' : '');
+    item.addEventListener('click', () => openNote(note.id).catch((e) => setStatus(e.message, true)));
 
     const title = document.createElement('div');
     title.className = 'note-title';
-    if (state.pins.has(note.path)) {
+    if (state.pins.has(note.id)) {
       const pin = document.createElement('span');
       pin.className = 'pin-mark';
       pin.textContent = '★';
@@ -134,7 +178,7 @@ function renderList() {
 }
 
 function updatePinButton() {
-  const pinned = state.current && state.pins.has(state.current.path);
+  const pinned = state.current && state.pins.has(state.current.id);
   $('toggle-pin').textContent = pinned ? '★' : '☆';
   $('toggle-pin').classList.toggle('active', !!pinned);
   $('toggle-pin').title = pinned ? '取消置顶' : '置顶';
@@ -154,43 +198,68 @@ function applyViewMode() {
 async function refreshNotes() {
   let result = requireOk(native('listDir', state.notesDir));
   let entries = result.entries || [];
-  if (!entries.some((e) => e.isFile && /\.txt$/i.test(e.name))) {
+  const createdSample = !entries.some((e) => e.isFile && /\.txt$/i.test(e.name));
+  if (createdSample) {
     requireOk(native('ensureSample'));
     result = requireOk(native('listDir', state.notesDir));
     entries = result.entries || [];
   }
+  const manifestText = readOptionalText(notePath(MANIFEST_FILE));
+  const vault = resolveVault({ entries, manifestText, extensions: ['txt'] });
   const notes = [];
-  for (const entry of entries) {
-    if (!entry.isFile || !/\.txt$/i.test(entry.name)) continue;
-    const path = state.notesDir.replace(/\/+$/, '') + '/' + entry.name;
-    const old = state.notes.find((n) => n.path === path);
+  for (const located of vault.notes) {
+    const entry = located.entry;
+    const path = notePath(located.file);
+    const old = state.notes.find((n) => n.id === located.id) || state.notes.find((n) => n.path === path);
     let content = old?.content || '';
     if (!(state.current?.path === path && state.dirty)) {
       const read = native('readText', path);
       if (read.ok) content = read.content || '';
     }
-    notes.push({ path, name: entry.name, mtimeMs: entry.mtimeMs || 0, size: entry.size || 0, content });
+    notes.push({
+      id: located.id, file: located.file, createdAt: located.createdAt,
+      path, name: located.file, mtimeMs: entry.mtimeMs || 0,
+      size: entry.size || 0, content,
+    });
   }
+  state.vault = vault;
   state.notes = notes;
+  if (createdSample) {
+    // 仅原生桥刚创建的样本立即分配新 ID；已有 welcome.txt 仍走 v0 legacy 读取。
+    for (const note of notes) {
+      const oldId = note.id;
+      const id = allocateNoteId(vault);
+      const createdAt = Date.now();
+      unregisterVaultNote(vault, oldId);
+      registerVaultNote(vault, { id, file: note.file, createdAt });
+      note.id = id;
+      note.createdAt = createdAt;
+    }
+    persistManifest();
+  }
+  const diskPins = migrateLegacyPins(readOptionalText(notePath(PINS_FILE)), notes, state.notesDir);
+  const legacyPins = migrateLegacyPins(state.legacyPins, notes, state.notesDir);
+  state.pins = new Set([...new Set([...diskPins, ...legacyPins])].sort());
   renderList();
 }
 
-async function openNote(path) {
-  if (!path) return;
+async function openNote(idOrPath) {
+  if (!idOrPath) return;
   await saveCurrent();
-  const read = native('readText', path);
+  const note = state.notes.find((n) => n.id === idOrPath || n.path === idOrPath);
+  if (!note) return importNoteFromPath(idOrPath);
+  const read = native('readText', note.path);
   requireOk(read);
-  state.current = { path };
+  state.current = { id: note.id, path: note.path, savedContent: read.content || '' };
   state.content = read.content || '';
+  note.content = state.content;
   editor.value = state.content;
   state.dirty = false;
-  if (!state.notes.some((n) => n.path === path)) {
-    const st = native('stat', path);
-    state.notes.push({ path, name: baseName(path), mtimeMs: st.mtimeMs || Date.now(), size: st.size || 0, content: state.content });
-  }
+  state.config.lastSelectedNoteId = note.id;
+  saveConfig();
   $('welcome').hidden = true;
-  $('current-title').textContent = noteTitle(path, state.content);
-  $('current-title').title = path;
+  $('current-title').textContent = noteTitle(note.path, state.content);
+  $('current-title').title = note.path;
   renderList();
   applyViewMode();
   wordCount();
@@ -198,21 +267,46 @@ async function openNote(path) {
 
 async function saveCurrent() {
   if (!state.current || !state.dirty) return;
+  const id = state.current.id;
   const path = state.current.path;
+  const oldContent = state.current.savedContent ?? '';
   const content = currentContent();
   const seq = ++state.saveSeq;
+  let bodyWritten = false;
+  let manifestRequired = false;
   setStatus('保存中…');
   try {
+    const registeredFile = state.vault?.records[id]?.file;
+    if (!registeredFile || notePath(registeredFile) !== path) {
+      throw new Error('笔记的清单 ID 与文件映射已被外部改变，未覆盖正文');
+    }
+    const diskBefore = requireOk(native('readText', path));
+    if ((diskBefore.content || '') !== oldContent) throw new Error('磁盘上的笔记已被外部修改，未覆盖正文');
     requireOk(native('writeText', path, content));
-    if (seq !== state.saveSeq || state.current?.path !== path) return;
+    bodyWritten = true;
+    manifestRequired = state.vault.formatVersion === 0 || state.vault.dirty;
+    if (manifestRequired) persistManifest();
+    if (seq !== state.saveSeq || state.current?.id !== id) return;
+    state.current.savedContent = content;
     state.content = content;
     state.dirty = false;
-    const note = state.notes.find((n) => n.path === path);
+    const note = state.notes.find((n) => n.id === id);
     if (note) { note.content = content; note.mtimeMs = Date.now(); note.size = content.length; }
     setStatus(`已保存 ${nowTime()}`);
     renderList();
   } catch (err) {
-    setStatus(`保存失败：${err.message || err}`, true);
+    let message = err.message || String(err);
+    // 清单失败时尽力回滚刚写的正文；回滚也失败则如实告知，绝不显示保存成功。
+    if (bodyWritten && manifestRequired && state.current?.id === id) {
+      const latest = native('readText', path);
+      if (latest.ok && (latest.content || '') === content) {
+        try { requireOk(native('writeText', path, oldContent)); }
+        catch (rollbackError) { message += '；正文已写入且回滚旧正文失败'; }
+      } else {
+        message += '；检测到正文已被外部改变，未执行回滚覆盖';
+      }
+    }
+    setStatus(`保存失败：${message}`, true);
     throw err;
   }
 }
@@ -236,37 +330,73 @@ function scheduleSave() {
 
 async function newNote() {
   await saveCurrent();
-  const path = `${state.notesDir}/note-${Date.now().toString(36)}.txt`;
+  const file = unusedNoteFile(`note-${Date.now().toString(36)}.txt`);
+  const path = notePath(file);
+  const id = allocateNoteId(state.vault);
+  const createdAt = Date.now();
+  const wasDirty = state.vault.dirty;
   requireOk(native('writeText', path, ''));
-  state.notes.push({ path, name: baseName(path), mtimeMs: Date.now(), size: 0, content: '' });
-  await openNote(path);
+  try {
+    registerVaultNote(state.vault, { id, file, createdAt });
+    persistManifest();
+  } catch (err) {
+    delete state.vault.records[id];
+    state.vault.dirty = wasDirty;
+    // 保留未登记正文供下次扫描恢复，不冒然删除可能被并发改写的文件。
+    throw err;
+  }
+  state.notes.push({ id, file, createdAt, path, name: file, mtimeMs: createdAt, size: 0, content: '' });
+  await openNote(id);
   editor.focus();
 }
 async function deleteCurrent() {
   if (!state.current) return;
-  const path = state.current.path;
+  const { id, path } = state.current;
   if (!window.confirm(`确定删除「${noteTitle(path, currentContent())}」吗？`)) return;
   await saveCurrent();
   requireOk(native('deleteFile', path));
-  state.pins.delete(path);
-  saveConfig();
-  state.notes = state.notes.filter((n) => n.path !== path);
+  const failures = [];
+  const oldRecord = state.vault.records[id];
+  const wasDirty = state.vault.dirty;
+  unregisterVaultNote(state.vault, id);
+  if (state.vault.formatVersion === 1) {
+    try { persistManifest(); }
+    catch (err) {
+      state.vault.records[id] = oldRecord;
+      state.vault.dirty = wasDirty;
+      failures.push(`正文已删除，但清单更新失败：${err.message || err}`);
+    }
+  }
+  const nextPins = new Set(state.pins);
+  nextPins.delete(id);
+  if (!failures.length && nextPins.size !== state.pins.size) {
+    try { persistPins(nextPins); } catch (err) { failures.push(`置顶更新失败：${err.message || err}`); }
+  }
+  state.pins = nextPins;
+  state.notes = state.notes.filter((n) => n.id !== id);
   state.current = null;
   state.content = '';
   state.dirty = false;
+  state.config.lastSelectedNoteId = null;
+  saveConfig();
   editor.value = '';
   $('current-title').textContent = '选择一篇笔记';
   $('current-title').title = '';
   renderList();
-  if (state.notes.length) await openNote(sortNotes(state.notes, state.pins)[0].path);
+  if (state.notes.length) await openNote(sortNotes(state.notes, state.pins)[0].id);
   else $('welcome').hidden = false;
+  if (failures.length) throw new Error(failures.join('；'));
 }
 function togglePin() {
   if (!state.current) return;
-  const path = state.current.path;
-  if (state.pins.has(path)) state.pins.delete(path); else state.pins.add(path);
-  saveConfig();
-  renderList();
+  const nextPins = new Set(state.pins);
+  if (nextPins.has(state.current.id)) nextPins.delete(state.current.id); else nextPins.add(state.current.id);
+  try {
+    persistPins(nextPins);
+    renderList();
+  } catch (err) {
+    setStatus(`置顶保存失败：${err.message || err}`, true);
+  }
 }
 
 function wrapSelection(prefix, suffix = prefix) {
@@ -297,18 +427,40 @@ function toggleTask() {
 
 function importNote() {
   const id = `pick-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  pickCallbacks.set(id, (path) => openNote(path));
+  pickCallbacks.set(id, (path) => importNoteFromPath(path));
   N.pick('file', id);
+}
+async function importNoteFromPath(sourcePath) {
+  if (!/\.txt$/i.test(baseName(sourcePath))) throw new Error('只支持导入 .txt 笔记');
+  await saveCurrent();
+  const content = requireOk(native('readText', sourcePath)).content || '';
+  const file = unusedNoteFile(baseName(sourcePath));
+  const path = notePath(file);
+  const id = allocateNoteId(state.vault);
+  const wasDirty = state.vault.dirty;
+  requireOk(native('writeText', path, content));
+  try {
+    registerVaultNote(state.vault, { id, file, createdAt: null });
+    persistManifest();
+  } catch (err) {
+    delete state.vault.records[id];
+    state.vault.dirty = wasDirty;
+    // 保留导入正文供恢复；不能因并发者可能写入相同内容就删除文件。
+    throw err;
+  }
+  state.notes.push({ id, file, createdAt: null, path, name: file, mtimeMs: Date.now(), size: content.length, content });
+  await openNote(id);
 }
 window.__shanjiHapPickResult = (id, raw) => {
   const cb = pickCallbacks.get(id);
   if (!cb) return;
   pickCallbacks.delete(id);
   const result = parse(raw);
-  if (result.ok && result.path) cb(result.path);
-  else if (!result.cancelled) setStatus(result.err || '导入失败', true);
+  if (result.ok && result.path) {
+    Promise.resolve(cb(result.path)).catch((err) => setStatus(`导入失败：${err.message || err}`, true));
+  } else if (!result.cancelled) setStatus(result.err || '导入失败', true);
 };
-window.__shanjiHapOpenIncoming = (path) => openNote(path);
+window.__shanjiHapOpenIncoming = (path) => importNoteFromPath(path).catch((err) => setStatus(`导入失败：${err.message || err}`, true));
 
 function bindEvents() {
   $('new-note').addEventListener('click', () => newNote().catch((e) => setStatus(e.message, true)));
@@ -350,9 +502,7 @@ function bindEvents() {
     else if (event.shiftKey && key === 'l') { event.preventDefault(); toggleTask(); }
   });
   window.addEventListener('beforeunload', () => {
-    if (state.current && state.dirty) {
-      try { requireOk(native('writeText', state.current.path, currentContent())); } catch {}
-    }
+    if (state.current && state.dirty) saveCurrent().catch(() => {});
   });
 }
 
@@ -367,8 +517,10 @@ async function init() {
     bindEvents();
     await refreshNotes();
     const startup = native('takeStartupPath');
-    if (startup.path) await openNote(startup.path);
-    else if (state.notes.length) await openNote(sortNotes(state.notes, state.pins)[0].path);
+    const lastSelected = state.notes.find((note) => note.id === state.config.lastSelectedNoteId);
+    if (startup.path) await importNoteFromPath(startup.path);
+    else if (lastSelected) await openNote(lastSelected.id);
+    else if (state.notes.length) await openNote(sortNotes(state.notes, state.pins)[0].id);
     else await newNote();
     setStatus(`闪记 ${state.env.appVersion || ''} · 本地存储`);
   } catch (err) {

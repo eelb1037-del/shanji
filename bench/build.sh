@@ -9,6 +9,8 @@ SDK_265="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
 ARGS=()
 [ -d "$SDK_265" ] && ARGS+=(-sdk "$SDK_265")
 mkdir -p "$(dirname "$OUT")"
+VAULT=()
+[ -f "$SRC/VaultFormat.swift" ] && VAULT+=("$SRC/VaultFormat.swift")
 swiftc -O -swift-version 5 -module-cache-path "$PWD/.module-cache" -target arm64-apple-macos14.0 \
   -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker 26.5 "${ARGS[@]}" \
-  "$SRC/NoteStore.swift" "$SRC/EditorStyle.swift" "$SRC/NoteEditor.swift" bench.swift -o "$OUT"
+  "${VAULT[@]}" "$SRC/NoteStore.swift" "$SRC/EditorStyle.swift" "$SRC/NoteEditor.swift" bench.swift -o "$OUT"

@@ -33,6 +33,29 @@ test('HAP 只自动加载/新建 txt', () => {
   assert.equal(app.includes('note-${Date.now().toString(36)}.md'), false);
 });
 
+test('HAP 清单与 ID 置顶走原生原子写，不再向 localStorage 写路径', () => {
+  const app = fs.readFileSync(new URL('app.mjs', root), 'utf8');
+  assert.match(app, /writeText', notePath\(MANIFEST_FILE\)/);
+  assert.match(app, /writeText', notePath\(PINS_FILE\)/);
+  assert.match(app, /migrateLegacyPins\(state\.legacyPins, notes, state\.notesDir\)/);
+  assert.match(app, /state\.config\.lastSelectedNoteId = note\.id/);
+  assert.equal(app.includes('localStorage.setItem(PINS_KEY'), false);
+  assert.equal(app.includes('state.pins.add(path)'), false);
+});
+
+test('macOS 重命名保持 noteId，应用和测试均编译 VaultFormat', () => {
+  const repo = new URL('../../../../../../../', root);
+  const noteStore = fs.readFileSync(new URL('NoteStore.swift', repo), 'utf8');
+  const sources = fs.readFileSync(new URL('swift-config.sh', repo), 'utf8');
+  const testScript = fs.readFileSync(new URL('test.sh', repo), 'utf8');
+  assert.equal(noteStore.includes('notes[idx].id ='), false);
+  assert.equal(noteStore.includes('historyFolder.appendingPathComponent(target'), false);
+  assert.match(noteStore, /writeMetadataAtomically\(data, to: manifestURL\)/);
+  assert.match(noteStore, /try data\.write\(to: url, options: \.atomic\)/);
+  assert.match(sources, /SHANJI_APP_SOURCES="VaultFormat\.swift NoteStore\.swift/);
+  assert.match(testScript, /VaultFormat\.swift NoteStore\.swift/);
+});
+
 test('页面引用本地 CSS/JS，不依赖远程资源', () => {
   assert.match(html, /href="\.\/style\.css"/);
   assert.match(html, /type="module" src="\.\/app\.mjs"/);

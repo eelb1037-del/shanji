@@ -36,14 +36,17 @@ export function noteMatches(query, path, content) {
   return String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean).every((term) => haystack.includes(term));
 }
 
-export function sortNotes(notes, pinnedPaths) {
-  const pins = pinnedPaths instanceof Set ? pinnedPaths : new Set(pinnedPaths || []);
+export function sortNotes(notes, pinnedIds) {
+  const pins = pinnedIds instanceof Set ? pinnedIds : new Set(pinnedIds || []);
+  const identity = (note) => String(note.id || note.path || '');
+  const pinned = (note) => pins.has(identity(note)) || (!note.id && pins.has(note.path));
   return [...notes].sort((a, b) => {
-    const pa = pins.has(a.path) ? 1 : 0;
-    const pb = pins.has(b.path) ? 1 : 0;
+    const pa = pinned(a) ? 1 : 0;
+    const pb = pinned(b) ? 1 : 0;
     if (pa !== pb) return pb - pa;
     if ((b.mtimeMs || 0) !== (a.mtimeMs || 0)) return (b.mtimeMs || 0) - (a.mtimeMs || 0);
-    return baseName(a.path).localeCompare(baseName(b.path), 'zh-Hans-CN');
+    const aId = identity(a), bId = identity(b);
+    return aId < bId ? -1 : (aId > bId ? 1 : 0);
   });
 }
 

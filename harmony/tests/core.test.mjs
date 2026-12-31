@@ -27,6 +27,15 @@ test('置顶优先，其余按修改时间倒序且不修改原数组', () => {
   assert.deepEqual(notes.map((n) => n.path), ['a.md', 'b.md', 'c.md']);
 });
 
+test('v1 排序按稳定 noteId 置顶；file 改变不影响 ID', () => {
+  const notes = [
+    { id: 'stable-b', path: '/notes/改名.md', mtimeMs: 1 },
+    { id: 'stable-a', path: '/notes/另一篇.md', mtimeMs: 1 },
+  ];
+  const out = sortNotes(notes, new Set(['stable-b']));
+  assert.deepEqual(out.map((n) => n.id), ['stable-b', 'stable-a']);
+});
+
 test('Markdown 基础元素正确渲染', () => {
   const html = markdownToHtml('## 标题\n\n**粗体** `code`\n\n- [x] 已完成\n- [ ] 待办\n\n```js\nconst a=1;\n```');
   assert.match(html, /<h2>标题<\/h2>/);
