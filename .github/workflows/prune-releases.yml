@@ -1,0 +1,32 @@
+name: prune-releases
+
+on:
+  release:
+    types: [published]
+  schedule:
+    # 每周一 UTC 03:00 兜底检查
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 保留最近 5 个 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 按发布时间倒序，跳过草稿，只保留最新 5 个正式 Release
+          gh api "repos/$GH_REPO/releases?per_page=100" \
+            --jq '[.[] | select(.draft == false)] | sort_by(.published_at) | reverse | .[5:] | .[].tag_name' |
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            echo "删除旧 Release: $tag"
+            gh release delete "$tag" --yes --cleanup-tag
+          done

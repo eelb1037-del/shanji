@@ -145,6 +145,7 @@ open build/闪记.app
 - 发布产物：`build/Shanji-vX.Y.Z-macOS.zip`。
 - 发布使用 ad-hoc 签名，未做 Apple 公证；首次打开若被 Gatekeeper 拦截，按上方安装说明右键 → 打开。
 - HarmonyOS HAP 不包含在 macOS Release 中；HAP 使用根目录的 `npm run test:harmony`、`npm run build:harmony`、`npm run sign:harmony` 单独构建和测试签名，签名产物不随本仓库 Release 自动发布。
+- **旧版本保留策略**：`.github/workflows/prune-releases.yml` 会在新 Release 发布后、每周定时以及手动触发时，按发布时间只保留最近 5 个正式 Release（草稿不计入），更早的 Release 及其标签会被自动删除。
 
 ## 图标(双状态)
 
