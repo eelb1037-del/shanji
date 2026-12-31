@@ -102,18 +102,49 @@ open build/闪记.app
 
 ## 发版
 
+### 日常提交与 CI
+
+- 推送 `main` 或提交 PR 时，`.github/workflows/ci.yml` 在 macOS runner 上运行：
+  - `./test.sh`：数据层逻辑测试 + 编辑器行为测试 + 整个应用类型检查；
+  - `./build.sh`：构建 `build/闪记.app`。
+- CI 只验证，不会上传构建产物，也不会自动创建 Release。
+
+### 本地一键发布
+
+发布由仓库根的 `release.sh` 完成，需要 macOS 和已登录的 GitHub CLI（`gh`），且发布前工作区必须干净：
+
 ```bash
-./release.sh vX.Y.Z   # 同步源码版本号 → 测试 → 构建 → zip → tag → push → GitHub Release(挂 zip)
+./release.sh vX.Y.Z
 ```
 
-说明:
+脚本按以下顺序执行：
 
-- 版本号由脚本写进源码 `Info.plist` 并单独提交一次(`build: 源码 Info.plist 版本号同步为 X.Y.Z`),标签就打在这个提交上,不用再手改
-- 中途失败(断网、`gh` 报错)直接重跑同一条命令:已经做完的步骤(版本号提交、标签、推送)会跳过;Release 建了但没传上附件就补传;已经发好的不再动,不会覆盖后来在网页上手改的说明
-- 更新说明默认按上一个标签以来的提交生成,末尾带完整变更的对比链接(`--generate-notes` 只列 PR,这个仓库没有 PR)。想自己写就 `RELEASE_NOTES=说明.md ./release.sh vX.Y.Z`
-- 构建号是提交数(`git rev-list --count HEAD`),只写进打包产物,源码里的 `CFBundleVersion` 保持 1
-- 改过打包产物的 plist 之后重新签名,签完校验一遍(`codesign --verify --deep --strict`),不过就停在这里,不会打出 zip
-- zip 命名 `Shanji-vX.Y.Z-macOS.zip`
+1. **前置检查**
+   - 检查 `gh` 可用、工作区无未提交改动；
+   - 拉取最新 tag；
+   - 检查本地和远端是否已存在同名 tag；若存在但指向别的提交，立即拒绝发布；
+   - 如果源码 `Info.plist` 的版本不是 `X.Y.Z`，脚本会修改 `Info.plist` 并自动提交一次：
+     `build: 源码 Info.plist 版本号同步为 X.Y.Z`，tag 打在这个提交上。
+2. **1/5 测试**：执行 `./test.sh`。
+3. **2/5 构建与重签名**：执行 `./build.sh` 生成 `build/闪记.app`，核对产物版本；把构建号（当前提交数）只写入打包产物的 `CFBundleVersion`，源码中的 `CFBundleVersion` 保持 `1`，随后按固定 designated requirement 重签名并执行 `codesign --verify --deep --strict`。
+4. **3/5 打包 ZIP**：生成 `build/Shanji-vX.Y.Z-macOS.zip`，内含 `闪记.app`。
+5. **4/5 打标签并推送**：创建 `vX.Y.Z` 标签并推送当前提交与标签。
+6. **5/5 GitHub Release**：
+   - 默认按上一个版本标签以来的提交生成更新说明，排除版本号同步提交，末尾附 `compare` 对比链接；
+   - 也可以自定义说明：
+     ```bash
+     RELEASE_NOTES=说明.md ./release.sh vX.Y.Z
+     ```
+   - Release 不存在时执行 `gh release create vX.Y.Z`，标题为 `闪记 vX.Y.Z`，上传 ZIP 并标记 latest；
+   - Release 已存在但缺少 ZIP 时补传附件并更新说明；
+   - Release 已存在且已有同名 ZIP 时不再覆盖附件，也不覆盖网页上手动修改过的说明。
+
+### 失败重跑与产物
+
+- 中途失败（断网、`gh` 报错等）可直接重跑同一条 `./release.sh vX.Y.Z`：测试、构建和打包会重新执行，已完成的版本号提交、标签创建和推送会跳过，缺失的 Release 附件会补传。
+- 发布产物：`build/Shanji-vX.Y.Z-macOS.zip`。
+- 发布使用 ad-hoc 签名，未做 Apple 公证；首次打开若被 Gatekeeper 拦截，按上方安装说明右键 → 打开。
+- HarmonyOS HAP 不包含在 macOS Release 中；HAP 使用根目录的 `npm run test:harmony`、`npm run build:harmony`、`npm run sign:harmony` 单独构建和测试签名，签名产物不随本仓库 Release 自动发布。
 
 ## 图标(双状态)
 
