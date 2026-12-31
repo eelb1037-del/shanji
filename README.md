@@ -17,7 +17,7 @@
 2. 首次打开若提示无法验证开发者:右键 → 打开
 3. 允许访问「文稿」文件夹(笔记默认存在 `~/Documents/闪记/`)
 
-跨平台正文、稳定笔记 ID、置顶、历史和设置的 Shanji Vault v1 规范见 [`docs/data-format.md`](docs/data-format.md)，机器可读 Schema 与示例位于 `schemas/`。macOS 与 HAP 源码现已支持 v0/v1 双读和最小按需迁移：无清单的旧目录保持原文件名读取，只在元数据变更时生成/更新清单，不批量重写正文。具体验证边界与未完成功能见文档第 12 节。
+跨平台正文、稳定笔记 ID、置顶、历史和设置的 Shanji Vault v1 规范见 [`docs/data-format.md`](docs/data-format.md)，机器可读 Schema 与示例位于 `schemas/`。macOS 与 HAP 源码现已支持 v0/v1 双读和最小按需迁移：无清单的旧目录保持原文件名读取，只在元数据变更时生成/更新清单，不批量重写正文。具体验证边界与未完成功能见文档第 12 节；本轮改动总结和 Mac 后续验证步骤见 [`docs/MAC-VERIFICATION.md`](docs/MAC-VERIFICATION.md)。
 
 ## 运行
 
