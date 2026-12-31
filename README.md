@@ -2,14 +2,14 @@
 
 # 闪记 Shanji — 极简本地记事本(macOS 原生)
 
-[![CI](https://github.com/eelb1037-del/shanji/actions/workflows/ci.yml/badge.svg)](https://github.com/eelb1037-del/shanji/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/eelb1037-del/shanji?label=%E6%9C%80%E6%96%B0%E7%89%88)](https://github.com/eelb1037-del/shanji/releases)
+[![CI](https://github.com/eelb1037/shanji/actions/workflows/ci.yml/badge.svg)](https://github.com/eelb1037/shanji/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/eelb1037/shanji?label=%E6%9C%80%E6%96%B0%E7%89%88)](https://github.com/eelb1037/shanji/releases)
 
 「最快从打开到输入」的中文记事本。无账号、无数据库、不联网:
 **每条笔记就是你文件夹里的一个 .md 文件**,数据完全属于你。
 
 > CI:推送到 main 会自动跑测试并构建 .app 做验证,不保存构建产物(见 `.github/workflows/ci.yml`)。
-> 下载安装包:见 [Releases](https://github.com/eelb1037-del/shanji/releases)。
+> 下载安装包:见 [Releases](https://github.com/eelb1037/shanji/releases)。
 
 ## 安装(Release 下载)
 
