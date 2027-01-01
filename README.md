@@ -128,8 +128,10 @@ open build/闪记.app
    - 检查 `gh` 可用、工作区无未提交改动；
    - 拉取最新 tag；
    - 检查本地和远端是否已存在同名 tag；若存在但指向别的提交，立即拒绝发布；
-   - 如果源码 `Info.plist` 的版本不是 `X.Y.Z`，脚本会修改 `Info.plist` 并自动提交一次：
-     `build: 源码 Info.plist 版本号同步为 X.Y.Z`，tag 打在这个提交上。
+   - 版本号有两处：`Info.plist` 是 macOS 的，`package.json` 是鸿蒙侧的唯一来源（构建 HAP 时
+     `harmony/scripts/sync-version.mjs` 从它同步 `versionName` / `versionCode`）。任何一处不是 `X.Y.Z`，
+     脚本就把两处一起改掉，并同步 HAP 的版本元数据（`app.json5`、`oh-package.json5`、`NativeBridge.ets`），
+     自动提交一次 `build: 源码版本号同步为 X.Y.Z`，tag 打在这个提交上。
 2. **1/5 测试**：执行 `./test.sh`。
 3. **2/5 构建与重签名**：执行 `./build.sh` 生成 `build/闪记.app`，核对产物版本；把构建号（当前提交数）只写入打包产物的 `CFBundleVersion`，源码中的 `CFBundleVersion` 保持 `1`，随后按固定 designated requirement 重签名并执行 `codesign --verify --deep --strict`。
 4. **3/5 打包 ZIP**：生成 `build/Shanji-vX.Y.Z-macOS.zip`，内含 `闪记.app`。
