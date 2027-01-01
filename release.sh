@@ -52,13 +52,31 @@ for c in "$TAG_COMMIT" "$REMOTE_TAG_COMMIT"; do
 done
 SRC_VER=$("$PB" -c 'Print :CFBundleShortVersionString' Info.plist)
 PKG_VER=$(node -p "require('./package.json').version")
-if [ "$SRC_VER" != "$NUM" ] || [ "$PKG_VER" != "$NUM" ]; then
+# package-lock.json 里也有两处版本号(根的 version 和 packages[""].version)。npm 不会因为 package.json 改了 version 就去动它,
+# 得跟着一起改。LOCK_VER 记成「根版本 packages[\"\"] 版本」:没有 lock 文件就留空;有 lock 但结构或排版不认识就记成 ?(下面拒绝)
+LOCK_VER=""
+if [ -f package-lock.json ]; then
+  # 只改两处版本号、其余字节不动的做法,前提是文件就是 npm 写出来的样子(2 空格缩进、末尾换行),重新序列化后逐字节相同
+  LOCK_VER=$(node -e "
+const fs = require('fs');
+const text = fs.readFileSync('package-lock.json', 'utf8');
+const lock = JSON.parse(text);
+const plain = lock.packages && lock.packages[''] && typeof lock.version === 'string'
+  && JSON.stringify(lock, null, 2) + '\n' === text;
+process.stdout.write(plain ? lock.version + ' ' + lock.packages[''].version : '?');
+") || { echo "❌ package-lock.json 读不出来(不是合法 JSON?)"; exit 1; }
+fi
+if [ "$LOCK_VER" = "?" ]; then
+  echo "❌ package-lock.json 不是 npm 的标准格式(或缺 packages[\"\"].version),不自动改。先跑一次 npm install 重新生成 lock"
+  exit 1
+fi
+if [ "$SRC_VER" != "$NUM" ] || [ "$PKG_VER" != "$NUM" ] || { [ -n "$LOCK_VER" ] && [ "$LOCK_VER" != "$NUM $NUM" ]; }; then
   if [ -n "$TAG_COMMIT$REMOTE_TAG_COMMIT" ]; then
-    echo "❌ 标签 $VER 已经指向当前提交,但源码里的版本号是 Info.plist=$SRC_VER / package.json=$PKG_VER:这个标签不是发 $NUM 用的"
+    echo "❌ 标签 $VER 已经指向当前提交,但源码里的版本号是 Info.plist=$SRC_VER / package.json=$PKG_VER / package-lock.json=${LOCK_VER:-无}:这个标签不是发 $NUM 用的"
     exit 1
   fi
-  # 两处的版本号一起升:Info.plist 是 Mac 的,package.json 是鸿蒙侧的唯一来源(HAP 构建时从它同步 versionName / versionCode)。
-  # 以前只升 Info.plist,package.json 停在旧版本,按标签打 HAP 会得到旧版本号
+  # 三处的版本号一起升:Info.plist 是 Mac 的,package.json 是鸿蒙侧的唯一来源(HAP 构建时从它同步 versionName / versionCode),
+  # package-lock.json 是 npm 的。以前只升 Info.plist:package.json 停在旧版本,按标签打 HAP 会得到旧版本号;lock 则从来没跟过
   "$PB" -c "Set :CFBundleShortVersionString $NUM" Info.plist
   node -e "
 const fs = require('fs');
@@ -71,10 +89,24 @@ const out = text.replace(/(\"version\"\s*:\s*\")([^\"]+)(\")/, (m, a, old, b) =>
 fs.writeFileSync(file, out);
 " "$NUM"
   node -p "require('./package.json').version" | grep -qx "$NUM" || { echo "❌ package.json 的 version 没有改成 $NUM"; exit 1; }
+  COMMIT_PATHS=(Info.plist package.json)
+  if [ -n "$LOCK_VER" ]; then
+    node -e "
+const fs = require('fs');
+const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+lock.version = process.argv[1];
+lock.packages[''].version = process.argv[1];
+// 格式前面已经核对过是 npm 的标准排版,这样写出来只有那两行版本号不同
+fs.writeFileSync('package-lock.json', JSON.stringify(lock, null, 2) + '\n');
+" "$NUM"
+    node -p "const l = require('./package-lock.json'); l.version + ' ' + l.packages[''].version" | grep -qx "$NUM $NUM" \
+      || { echo "❌ package-lock.json 的版本号没有改成 $NUM"; exit 1; }
+    COMMIT_PATHS+=(package-lock.json)
+  fi
   # 同步 HAP 的版本元数据(app.json5 / oh-package.json5 / NativeBridge)
   node harmony/scripts/sync-version.mjs
-  git commit --quiet -m "build: 源码版本号同步为 $NUM" -- Info.plist package.json harmony/AppScope/app.json5 harmony/oh-package.json5 harmony/entry/src/main/ets/bridge/NativeBridge.ets
-  echo "已提交版本号:Info.plist $SRC_VER / package.json $PKG_VER → $NUM"
+  git commit --quiet -m "build: 源码版本号同步为 $NUM" -- "${COMMIT_PATHS[@]}" harmony/AppScope/app.json5 harmony/oh-package.json5 harmony/entry/src/main/ets/bridge/NativeBridge.ets
+  echo "已提交版本号:Info.plist $SRC_VER / package.json $PKG_VER${LOCK_VER:+ / package-lock.json ${LOCK_VER% *}} → $NUM"
 fi
 
 echo "▶ 1/5 逻辑测试"
