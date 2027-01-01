@@ -86,7 +86,7 @@ function persistPins(nextPins) {
   if (!state.vault) throw new Error('Vault 尚未初始化');
   // 先将可能随机恢复的 ID 固定到清单，避免写出只存在于本次内存中的置顶 ID。
   if (state.vault.formatVersion === 0 || state.vault.dirty) persistManifest();
-  requireOk(native('writeText', notePath(PINS_FILE), serializePins(nextPins, state.notes)));
+  requireOk(native('writeText', notePath(PINS_FILE), serializePins(nextPins, state.notes, state.vault.records)));
   state.pins = new Set(nextPins);
   try { localStorage.removeItem(PINS_KEY); } catch {}
   state.legacyPins = [];
@@ -198,7 +198,9 @@ function applyViewMode() {
 async function refreshNotes() {
   let result = requireOk(native('listDir', state.notesDir));
   let entries = result.entries || [];
-  const createdSample = !entries.some((e) => e.isFile && /\.txt$/i.test(e.name));
+  // 和 resolveVault 的扫描同一口径（只认小写 .txt）：库里只有 NOTE.TXT 时扫描不出笔记，这里也得算「没有笔记」，
+  // 否则既不建示例、又什么都不显示
+  const createdSample = !entries.some((e) => e.isFile && /\.txt$/.test(e.name));
   if (createdSample) {
     requireOk(native('ensureSample'));
     result = requireOk(native('listDir', state.notesDir));
@@ -237,8 +239,9 @@ async function refreshNotes() {
     }
     persistManifest();
   }
-  const diskPins = migrateLegacyPins(readOptionalText(notePath(PINS_FILE)), notes, state.notesDir);
-  const legacyPins = migrateLegacyPins(state.legacyPins, notes, state.notesDir);
+  // 第 4 个参数是完整清单：共享库里 macOS 的 .md 笔记 HAP 不加载（notes 里没有），但它们的置顶要保留
+  const diskPins = migrateLegacyPins(readOptionalText(notePath(PINS_FILE)), notes, state.notesDir, vault.records);
+  const legacyPins = migrateLegacyPins(state.legacyPins, notes, state.notesDir, vault.records);
   state.pins = new Set([...new Set([...diskPins, ...legacyPins])].sort());
   renderList();
 }

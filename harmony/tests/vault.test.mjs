@@ -75,6 +75,51 @@ test('旧 localStorage 绝对路径只转换成库内对应 noteId，pins 写出
   assert.equal(merged.some((id) => id.includes('/')), false);
 });
 
+test('共享库：HAP 只加载 .txt，macOS 笔记的置顶在启动和改写后都保留', () => {
+  const entries = [{ name: '工作.md', isFile: true }, { name: '备忘.txt', isFile: true }];
+  const manifest = JSON.stringify({
+    schemaVersion: 1,
+    notes: { 工作: { file: '工作.md', createdAt: null }, '01HZTXT0000000000000000A': { file: '备忘.txt', createdAt: 1760000000000 } },
+  });
+  const vault = resolveVault({ entries, manifestText: manifest, extensions: ['txt'] });
+  assert.deepEqual(vault.notes.map((n) => n.file), ['备忘.txt']);   // macOS 的 .md 不在 HAP 的笔记列表里
+  const pinsText = JSON.stringify(['工作', '01HZTXT0000000000000000A'], null, 2);
+
+  // 启动：只按 notes 判断会把「工作」滤掉
+  assert.deepEqual(migrateLegacyPins(pinsText, vault.notes, '/data/vault'), ['01HZTXT0000000000000000A']);
+  const loaded = migrateLegacyPins(pinsText, vault.notes, '/data/vault', vault.records);
+  assert.deepEqual(loaded, ['01HZTXT0000000000000000A', '工作']);
+
+  // 在 HAP 上取消「备忘」的置顶后写盘：macOS 那篇的置顶还在，写出的仍是合法的 pins
+  const next = new Set(loaded);
+  next.delete('01HZTXT0000000000000000A');
+  const written = JSON.parse(serializePins(next, vault.notes, vault.records));
+  assert.deepEqual(written, ['工作']);
+  assert.equal(validatePins(written), true);
+
+  // 不传清单的旧调用方式行为不变
+  assert.deepEqual(JSON.parse(serializePins(next, vault.notes)), []);
+});
+
+test('大写扩展名的文件不加载也不改名，不会卡住整个清单的写出', () => {
+  // 以前扫描不分大小写：NOTE.TXT 被当成笔记，序列化清单时却被拒 → 整个库的清单写不出来，任何一篇都存不了
+  const entries = [{ name: 'NOTE.TXT', isFile: true }, { name: '正常.txt', isFile: true }];
+  const vault = resolveVault({ entries, extensions: ['txt'] });
+  assert.deepEqual(vault.notes.map((n) => n.file), ['正常.txt']);
+  assert.deepEqual(Object.keys(vault.records), ['正常'], '大写扩展名的文件不进清单');
+  const manifest = JSON.parse(serializeManifest(vault));     // 以前这里抛「内存中的清单记录无效」
+  assert.equal(manifest.schemaVersion, 1);
+  assert.equal(validateManifest(manifest), true);
+
+  // 库里只有大写扩展名的文件：什么都不加载，但照样能写出（空）清单、不会报错
+  const onlyUpper = resolveVault({ entries: [{ name: 'ONLY.TXT', isFile: true }], extensions: ['txt'] });
+  assert.deepEqual(onlyUpper.notes, []);
+  assert.equal(JSON.parse(serializeManifest(onlyUpper)).schemaVersion, 1);
+
+  // 清单里登记着大写扩展名的记录（别处写进来的）仍按原规则拒绝，不被悄悄接受
+  assert.throws(() => serializeManifest({ ...onlyUpper, records: { X: { file: 'NOTE.TXT', createdAt: null } } }), /清单记录无效/);
+});
+
 test('新建分配稳定 ULID，注册后删除不影响其它记录', () => {
   const vault = resolveVault({ entries: fixture.v0.entries, extensions: ['txt'] });
   const id = generateNoteId(1760000000000, () => 0.5);

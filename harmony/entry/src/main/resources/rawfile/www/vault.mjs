@@ -73,9 +73,14 @@ function parseManifest(raw) {
   return { version: 1, root };
 }
 
+/**
+ * 扩展名分大小写，和 isValidNoteFile、manifest schema、macOS 的 VaultFormat 一致（规范：v1 写出仅小写 .md/.txt）。
+ * 以前这里不分大小写：NOTE.TXT 会被扫成笔记，序列化清单时却被拒 → 整个库的清单写不出来，任何一篇都存不了。
+ * 大写扩展名的文件不加载、不改名（规范：不批量改名），和它在 macOS 上的处境相同
+ */
 function extensionAllowed(file, extensions) {
-  const lower = String(file || '').toLowerCase();
-  return extensions.some((ext) => lower.endsWith(`.${ext}`));
+  const name = String(file || '');
+  return extensions.some((ext) => name.endsWith(`.${ext}`));
 }
 
 /**
@@ -217,10 +222,16 @@ function pinValues(raw) {
   }
 }
 
-/** 将 HAP 旧 absolute-path 置顶和已有 noteId 安全合并；库外路径、子目录和非法 ID 均丢弃。 */
-export function migrateLegacyPins(raw, notes, notesDir) {
+/**
+ * 将 HAP 旧 absolute-path 置顶和已有 noteId 安全合并；库外路径、子目录和非法 ID 均丢弃。
+ * notes 是当前平台加载的正文（只用来把旧绝对路径换算成 noteId）；
+ * records 是完整清单（含另一平台的正文）。已有的 noteId 只要还在清单里就保留：
+ * 只按 notes 判断的话，HAP 只加载 .txt，共享库里 macOS 笔记的置顶会被滤掉，再写盘就永久丢失
+ */
+export function migrateLegacyPins(raw, notes, notesDir, records = null) {
   const byId = new Map(notes.map((note) => [note.id, note]));
   const byFile = new Map(notes.map((note) => [note.file, note]));
+  const known = records ? new Set(Object.keys(records)) : null;
   const root = normalizeAbsolutePath(notesDir).replace(/\/+$/, '');
   const prefix = root === '/' ? '/' : `${root}/`;
   const result = new Set();
@@ -228,6 +239,11 @@ export function migrateLegacyPins(raw, notes, notesDir) {
     if (typeof value !== 'string') continue;
     if (byId.has(value)) {
       result.add(value);
+      continue;
+    }
+    // 清单里登记着、但当前平台没加载的正文（另一平台的笔记）：置顶照常保留
+    if (known && known.has(value)) {
+      if (isValidNoteId(value)) result.add(value);
       continue;
     }
     if (!value.startsWith('/')) continue;
@@ -241,8 +257,13 @@ export function migrateLegacyPins(raw, notes, notesDir) {
   return [...result].sort();
 }
 
-export function serializePins(pins, notes = null) {
-  const existing = notes ? new Set(notes.map((note) => note.id)) : null;
+/**
+ * records 给了就按完整清单（含另一平台的正文）判断 ID 是否有效；不给则沿用 notes（当前平台加载的正文）。
+ * 只按 notes 过滤会丢掉 macOS 笔记的置顶，见 migrateLegacyPins
+ */
+export function serializePins(pins, notes = null, records = null) {
+  const existing = records ? new Set(Object.keys(records))
+    : notes ? new Set(notes.map((note) => note.id)) : null;
   const values = [...new Set(pinValues(pins).filter((id) => isValidNoteId(id) && (!existing || existing.has(id))))].sort();
   return `${JSON.stringify(values, null, 2)}\n`;
 }

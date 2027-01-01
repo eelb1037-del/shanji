@@ -37,7 +37,10 @@ test('HAP 清单与 ID 置顶走原生原子写，不再向 localStorage 写路�
   const app = fs.readFileSync(new URL('app.mjs', root), 'utf8');
   assert.match(app, /writeText', notePath\(MANIFEST_FILE\)/);
   assert.match(app, /writeText', notePath\(PINS_FILE\)/);
-  assert.match(app, /migrateLegacyPins\(state\.legacyPins, notes, state\.notesDir\)/);
+  // 置顶按完整清单（vault.records）判断，不按当前平台加载的 notes：否则共享库里 macOS 笔记的置顶会被删掉
+  assert.match(app, /migrateLegacyPins\(state\.legacyPins, notes, state\.notesDir, vault\.records\)/);
+  assert.match(app, /migrateLegacyPins\(readOptionalText\(notePath\(PINS_FILE\)\), notes, state\.notesDir, vault\.records\)/);
+  assert.match(app, /serializePins\(nextPins, state\.notes, state\.vault\.records\)/);
   assert.match(app, /state\.config\.lastSelectedNoteId = note\.id/);
   assert.equal(app.includes('localStorage.setItem(PINS_KEY'), false);
   assert.equal(app.includes('state.pins.add(path)'), false);
