@@ -51,14 +51,30 @@ for c in "$TAG_COMMIT" "$REMOTE_TAG_COMMIT"; do
   fi
 done
 SRC_VER=$("$PB" -c 'Print :CFBundleShortVersionString' Info.plist)
-if [ "$SRC_VER" != "$NUM" ]; then
+PKG_VER=$(node -p "require('./package.json').version")
+if [ "$SRC_VER" != "$NUM" ] || [ "$PKG_VER" != "$NUM" ]; then
   if [ -n "$TAG_COMMIT$REMOTE_TAG_COMMIT" ]; then
-    echo "❌ 标签 $VER 已经指向当前提交,但源码里的版本号是 $SRC_VER:这个标签不是发 $NUM 用的"
+    echo "❌ 标签 $VER 已经指向当前提交,但源码里的版本号是 Info.plist=$SRC_VER / package.json=$PKG_VER:这个标签不是发 $NUM 用的"
     exit 1
   fi
+  # 两处的版本号一起升:Info.plist 是 Mac 的,package.json 是鸿蒙侧的唯一来源(HAP 构建时从它同步 versionName / versionCode)。
+  # 以前只升 Info.plist,package.json 停在旧版本,按标签打 HAP 会得到旧版本号
   "$PB" -c "Set :CFBundleShortVersionString $NUM" Info.plist
-  git commit --quiet -m "build: 源码 Info.plist 版本号同步为 $NUM" -- Info.plist
-  echo "已提交版本号:$SRC_VER → $NUM"
+  node -e "
+const fs = require('fs');
+const file = 'package.json';
+const text = fs.readFileSync(file, 'utf8');
+const pkg = JSON.parse(text);
+pkg.version = process.argv[1];
+// 只动 version 那一行,其余字节原样保留(缩进、换行、字段顺序)
+const out = text.replace(/(\"version\"\s*:\s*\")([^\"]+)(\")/, (m, a, old, b) => old === pkg.version ? m : a + pkg.version + b);
+fs.writeFileSync(file, out);
+" "$NUM"
+  node -p "require('./package.json').version" | grep -qx "$NUM" || { echo "❌ package.json 的 version 没有改成 $NUM"; exit 1; }
+  # 同步 HAP 的版本元数据(app.json5 / oh-package.json5 / NativeBridge)
+  node harmony/scripts/sync-version.mjs
+  git commit --quiet -m "build: 源码版本号同步为 $NUM" -- Info.plist package.json harmony/AppScope/app.json5 harmony/oh-package.json5 harmony/entry/src/main/ets/bridge/NativeBridge.ets
+  echo "已提交版本号:Info.plist $SRC_VER / package.json $PKG_VER → $NUM"
 fi
 
 echo "▶ 1/5 逻辑测试"
@@ -102,17 +118,17 @@ else
   PREV=$(git tag --list 'v*' --sort=-v:refname | grep -vx "$VER" | head -1 || true)
   REPO_SLUG=$(git remote get-url origin | sed -E 's#^(https?://|git@)[^:/]+[:/]##; s#\.git$##')
   if [ -n "$PREV" ]; then
-    COUNT=$(git log --no-merges --invert-grep --grep='源码 Info.plist 版本号同步' --format='%h' "$PREV..HEAD" | wc -l | tr -d ' ')
+    COUNT=$(git log --no-merges --invert-grep --grep='源码.*版本号同步为' --format='%h' "$PREV..HEAD" | wc -l | tr -d ' ')
     {
       echo "自 $PREV 以来的 $COUNT 个提交:"
       echo
-      git log --no-merges --invert-grep --grep='源码 Info.plist 版本号同步' --format='- %s' "$PREV..HEAD"
+      git log --no-merges --invert-grep --grep='源码.*版本号同步为' --format='- %s' "$PREV..HEAD"
       echo
       echo "**完整变更**:https://github.com/$REPO_SLUG/compare/$PREV...$VER"
     } > "$NOTES"
   else
     echo "首个版本。" > "$NOTES"
-    git log --no-merges --invert-grep --grep='源码 Info.plist 版本号同步' --format='- %s' >> "$NOTES"
+    git log --no-merges --invert-grep --grep='源码.*版本号同步为' --format='- %s' >> "$NOTES"
   fi
 fi
 ZIP_NAME=$(basename "$ZIP")
