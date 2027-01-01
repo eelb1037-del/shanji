@@ -84,5 +84,14 @@ make_1024 "$PACKAGING/icon-source.png" "$PACKAGING/icon-1024.png"
 make_1024 "$PACKAGING/icon-quit-source.png" "$PACKAGING/icon-quit-1024.png"
 sips -z 512 512 "$PACKAGING/icon-1024.png" --out "$PACKAGING/DockIcon-512.png" >/dev/null
 echo "已生成 $PACKAGING/DockIcon-512.png"
+# 鸿蒙侧图标统一用 192x192 PNG（避免把 1024 原图多份打包进 HAP）
+sips -z 192 192 "$PACKAGING/icon-1024.png" --out "$TMP/icon-192.png" >/dev/null
+for target in \
+  "harmony/AppScope/resources/base/media/app_icon.png" \
+  "harmony/entry/src/main/resources/base/media/start_icon.png" \
+  "harmony/entry/src/main/resources/rawfile/www/icons/icon-192.png"; do
+  cp "$TMP/icon-192.png" "$target"
+done
+echo "已同步 3 份 HarmonyOS 192x192 图标"
 swiftc "$PACKAGING/make-icns.swift" -o "$TMP/make-icns"
 "$TMP/make-icns" "$PACKAGING/icon-quit-1024.png" "$PACKAGING/AppIcon3.icns"

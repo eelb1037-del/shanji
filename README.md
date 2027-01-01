@@ -1,9 +1,10 @@
-<p align="center"><img src="packaging/icon-1024.png" width="128" alt="闪记图标"></p>
+<p align="center"><img src="packaging/DockIcon-512.png" width="128" alt="闪记图标"></p>
 
-# 闪记 Shanji — 极简本地记事本(macOS 原生)
+# 闪记 Shanji — 极简本地记事本（macOS 原生 / HarmonyOS）
 
 [![CI](https://github.com/eelb1037/shanji/actions/workflows/ci.yml/badge.svg)](https://github.com/eelb1037/shanji/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/eelb1037/shanji?label=%E6%9C%80%E6%96%B0%E7%89%88)](https://github.com/eelb1037/shanji/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 「最快从打开到输入」的中文记事本。无账号、无数据库、不联网:
 **每条笔记就是你文件夹里的一个 .md 文件**,数据完全属于你。
