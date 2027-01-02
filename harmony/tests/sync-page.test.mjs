@@ -325,6 +325,8 @@ test('鸿蒙页面整轮同步：启用 → 推 → 拉 → 冲突 → 置顶 �
   await window.__shanjiHapForeground();
   assert.equal(store2.getNote(copyId)?.content, '欢迎（冲突副本）\n鸿蒙又改的\n', '回滚后本地笔记重新推上去了');
   assert.equal(syncState().cursor <= store2.health().cursor, true, '本地游标不超过服务端 seq');
+  // 回滚恢复后 maxSeqSeen 必须下调到新服务端的 seq，不能还卡在旧库的 seqBefore 导致以后每轮全量重拉
+  assert.equal(syncState().maxSeqSeen, store2.health().cursor, `回滚后 maxSeqSeen 下调到新基线（${syncState().maxSeqSeen} === ${store2.health().cursor}）`);
   assert.match(syncStatus().textContent, /^↻ 已同步/);
   // 上面那段回滚，maxSeqSeen 可能是从拉取侧跟上的（本机拉过其它设备的变更）。
   // 只推不拉的设备（单设备用户的典型情况）拉取侧永远看不到自己的变更，只能靠推送响应里的 seq。

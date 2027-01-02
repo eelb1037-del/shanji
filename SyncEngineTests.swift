@@ -617,6 +617,10 @@ extension RunTests {
             check(server.rows[id]?.content == "回滚测试\nv\n", "回滚后笔记重新推上去了 \(trace)")
             check(last?.ok == true, "最后一轮成功：\(last?.error ?? last?.summary ?? "")")
             check(c.state.cursor <= server.seq, "本地游标不超过服务端的 seq")
+            // 回滚处理完之后 maxSeqSeen 要下调到新基线，下一轮不能继续误判成「又回滚了」并反复全量重拉
+            let nextRound = run(c)
+            check(nextRound.ok && !c.debugRolledBack && c.state.maxSeqSeen == server.seq,
+                  "回滚后下一轮不再误判回滚（maxSeqSeen=\(c.state.maxSeqSeen), server.seq=\(server.seq)）")
         }
 
         // 13. 服务端回了 conflict 且 serverNote 为空（它从没见过这篇，而本地带着 baseRev>0）：

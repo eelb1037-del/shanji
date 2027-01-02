@@ -734,7 +734,10 @@ async function syncRunOnce(force = false) {
     let pulled = await client.changes(st.cursor);
     // 服务端的最大 seq 比本机见过的还小：它从备份恢复过。从头拉一遍完整状态
     if (Number.isSafeInteger(pulled.upper) && pulled.upper < st.maxSeqSeen) {
+      const rolledUpper = pulled.upper;
       pulled = await client.changes(0);
+      // 下调 maxSeqSeen 到回滚后的新基线：不然之后每 30 秒都会继续判定成「又回滚了」并反复全量重拉
+      st.maxSeqSeen = Number.isSafeInteger(pulled.upper) ? pulled.upper : rolledUpper;
       // 重拉结果里没有、本地却记着 rev>0 的笔记，服务端已经没有它们了：把 rev 归零，计划器才会当成新笔记重推。
       // 本地是墓碑的不动（服务端也没有，没什么可删）
       const seen = new Set(pulled.notes.map((n) => n.noteId));
