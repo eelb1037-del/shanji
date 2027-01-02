@@ -467,7 +467,7 @@ export class NativeBridge {
         importsDir: this.importsDir,
         themesDir: this.themesDir,
         notesDir: this.notesDir,
-        appVersion: '0.3.6',
+        appVersion: '1.0.0',
       };
       return JSON.stringify(env);
     } catch (err) {
