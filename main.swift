@@ -337,11 +337,20 @@ private func installTitlebarStripCatcher(_ w: NSWindow) {
 // MARK: - 根布局
 
 struct ContentView: View {
-    @StateObject private var store = NoteStore()
+    // NoteStore 和 SyncController 要共享同一个 store；@StateObject 的 autoclosure 里拿不到另一个的值，
+    // 所以在 init 里建一次再分别交给两者。SwiftUI 保证 init 只在视图身份建立时跑
+    @StateObject private var store: NoteStore
+    @StateObject private var sync: SyncController
     @EnvironmentObject private var settings: EditorSettings
     @Environment(\.scenePhase) private var scenePhase
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var showQuickSwitcher = false
+
+    init() {
+        let store = NoteStore()
+        _store = StateObject(wrappedValue: store)
+        _sync = StateObject(wrappedValue: SyncController(store: store, defaults: .standard))
+    }
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -353,6 +362,7 @@ struct ContentView: View {
                 .navigationSplitViewColumnWidth(min: 220, ideal: 264, max: 360)
         } detail: {
             EditorView(store: store,
+                       sync: sync,
                        draftState: store.draftState,
                        isFocusMode: columnVisibility == .detailOnly,
                        onToggleSidebar: toggleSidebar)
@@ -372,6 +382,7 @@ struct ContentView: View {
         .onAppear {
             // 保存失败改用编辑区顶部的常驻横幅提醒(带「重试」「另存草稿」),不再弹挡住编辑器的模态框
             store.showsSaveFailureAlert = false
+            sync.reconfigure()
         }
         .onReceive(NotificationCenter.default.publisher(for: .shanjiToggleSidebar)) { _ in
             toggleSidebar()
@@ -384,11 +395,16 @@ struct ContentView: View {
                 // 切回前台:吸收外部编辑器对当前笔记的修改
                 store.syncExternalEdits()
                 store.startChangePolling()
+                Task { await sync.syncNow() }
             } else {
                 store.stopChangePolling()
                 store.flushPendingSave()
+                sync.stop()
             }
         }
+        // 本地保存/删除/置顶后防抖推一次
+        .onReceive(store.$saveStatus) { _ in sync.scheduleSync() }
+        .onReceive(store.$notes) { _ in sync.scheduleSync() }
         .onAppear {
             // 启动时场景本来就是 active 的话,上面那个 onChange 不会触发
             if scenePhase == .active { store.startChangePolling() }
@@ -661,6 +677,7 @@ func relativeDate(_ date: Date) -> String {
 
 struct EditorView: View {
     @ObservedObject var store: NoteStore
+    @ObservedObject var sync: SyncController
     @ObservedObject var draftState: DraftState
     var isFocusMode: Bool = false
     var onToggleSidebar: () -> Void = {}
@@ -713,13 +730,13 @@ struct EditorView: View {
             HistorySheet(store: store)
         }
         .sheet(isPresented: Snapshot.inlineSheet ? .constant(false) : $showAppearance) {
-            AppearanceSheet(store: store)
+            AppearanceSheet(store: store, sync: sync)
                 .environmentObject(settings)
         }
         .overlay {
             // 独立的面板窗口离屏画不出 SwiftUI 控件;验证面板布局时把它铺进主窗口再截
             if showAppearance, Snapshot.inlineSheet {
-                AppearanceSheet(store: store)
+                AppearanceSheet(store: store, sync: sync)
                     .fixedSize()
                     .environmentObject(settings)
                     .padding(28)
@@ -1248,6 +1265,7 @@ struct QuickSwitcherOverlay: View {
 
 struct AppearanceSheet: View {
     @ObservedObject var store: NoteStore
+    @ObservedObject var sync: SyncController
     @EnvironmentObject private var settings: EditorSettings
     @Environment(\.dismiss) private var dismiss
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
@@ -1334,6 +1352,10 @@ struct AppearanceSheet: View {
             Text("可将笔记目录选到 iCloud Drive 实现多台 Mac 自动同步；改动即时生效。")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
+
+            Divider()
+
+            SyncSettingsSection(controller: sync)
         }
         .padding(20)
         .frame(width: 520)

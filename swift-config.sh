@@ -13,7 +13,7 @@ if [ -d "$SHANJI_SDK_265" ]; then SHANJI_SDK_FLAG="-sdk $SHANJI_SDK_265"; fi
 SHANJI_SWIFTC_FLAGS="-swift-version 5 -target arm64-apple-macos14.0 -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker 26.5"
 
 # 应用的全部源文件。main.swift 是入口,只能和其它文件一起、按 -parse-as-library 整体编译
-SHANJI_APP_SOURCES="VaultFormat.swift NoteStore.swift EditorStyle.swift NoteEditor.swift SyncEngine.swift Snapshot.swift main.swift"
+SHANJI_APP_SOURCES="VaultFormat.swift NoteStore.swift EditorStyle.swift NoteEditor.swift SyncEngine.swift SyncSettings.swift Snapshot.swift main.swift"
 
 # source 的返回值是最后一条命令的状态:上面那个 if 在 SDK 不存在时返回 1,会让调用方的 set -e 直接退出
 true

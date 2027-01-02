@@ -254,6 +254,18 @@ final class SyncClient {
         return (r.cursor, r.noteCount)
     }
 
+    /// 设置页「测试连接」：还没保存配置时也要能测
+    func testConnection() async -> String {
+        do {
+            let h = try await health()
+            return "连接正常 · 服务器上 \(h.noteCount) 篇"
+        } catch let e as SyncError {
+            return e.errorDescription ?? "连接失败"
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     /// 追平 since 之后的所有变更，循环到 hasMore 为 false
     func changes(since: Int) async throws -> (cursor: Int, notes: [SyncRemoteNote], pins: [SyncRemotePin]) {
         var cursor = since
@@ -719,15 +731,4 @@ final class SyncCoordinator {
         return SyncRunResult(ok: true, summary: summary, error: nil)
     }
 
-    /// 设置页「测试连接」
-    func testConnection() async -> String {
-        do {
-            let h = try await client.health()
-            return "连接正常 · 服务器上 \(h.noteCount) 篇"
-        } catch let e as SyncError {
-            return e.errorDescription ?? "连接失败"
-        } catch {
-            return error.localizedDescription
-        }
-    }
 }
