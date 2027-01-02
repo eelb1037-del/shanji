@@ -3,6 +3,9 @@
 #   sync-server/deploy/deploy.sh            部署 / 更新代码并重启服务
 #   sync-server/deploy/deploy.sh --caddy    另外把 Caddy 的 8446 站点段加进 Caddyfile 并放行端口（改一次即可）
 #
+# 备份不在本脚本里：aliyun-sh 的 /usr/local/sbin/sh-backup-export.sh 会快照 data/shanji-sync.db，
+# M8 每天 04:00 的 kopia-snapshot 拉走并加密推到 NAS（见 deploy/README.md）
+#
 # 做法：rsync 代码到 ~/services/shanji-sync；远端安装官方 Node 预编译包（核对 sha256）、生成 Token（只在第一次）、
 # 装 systemd --user 服务并启动。改 Caddy / ufw 需要 sudo（这台机器 sudo 免密），其它都在用户目录里。
 #
@@ -58,10 +61,6 @@ else
   echo "Token 已存在，保留"
 fi
 
-echo "-- 备份用的强制命令脚本（给 M8 的专用钥匙）"
-# 必须可执行；authorized_keys 里那行 command= 指向它（见 deploy/README.md）
-chmod 700 backup-serve.sh
-
 echo "-- systemd --user"
 mkdir -p ~/.config/systemd/user
 cp deploy/shanji-sync.service ~/.config/systemd/user/shanji-sync.service
@@ -88,10 +87,10 @@ fi
 
 if [ "${WITH_CADDY}" = "1" ]; then
   echo "-- Caddy + ufw"
-  if sudo -n grep -q 'shanji-sync' /etc/caddy/Caddyfile 2>/dev/null; then
-    echo "Caddyfile 里已经有 shanji-sync 的站点段，不重复添加"
-  else
-    sudo -n cp /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak-\$(date +%Y%m%d-%H%M%S)
+  # 幂等：先删掉已有的 shanji-sync 站点段（从注释行到随后的那个顶层 "}"），再追加当前的版本。
+  # 改了站点段的写法后重跑这个脚本就能更新，不会出现「已有所以不添加」导致新配置进不去
+  sudo -n cp /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak-\$(date +%Y%m%d-%H%M%S)
+  sudo -n python3 -I deploy/strip-caddy-site.py /etc/caddy/Caddyfile
     sudo -n tee -a /etc/caddy/Caddyfile >/dev/null <<'CADDY'
 
 # 闪记跨端同步（shanji-sync）。后端只监听 127.0.0.1:${INTERNAL_PORT}；TLS 由 Caddy 用 ACME 短期 IP 证书终止
@@ -111,15 +110,23 @@ https://${PUBLIC_IP}:8446 {
 		-Server
 	}
 
-	reverse_proxy 127.0.0.1:${INTERNAL_PORT}
+	# 只放行同步接口；其它路径在这里就 404，不转到后端
+	@allowed path /api/v1/health /api/v1/changes /api/v1/push
+	handle @allowed {
+		reverse_proxy 127.0.0.1:${INTERNAL_PORT}
+	}
+	handle {
+		respond 404
+	}
 }
 CADDY
-    echo "已追加 Caddy 站点段（原文件备份为 Caddyfile.bak-*）"
-  fi
+    echo "已写入 Caddy 站点段（原文件备份为 Caddyfile.bak-*）"
   # restart 前的两道检查，任一不过就还原备份、不碰 Caddy：
-  # 1) 对外端口不能被别的进程占着（caddy validate 不会实际绑定端口，查不出这个；上一次就是后端占了 8446 导致 Caddy 起不来）
-  if ss -ltn | awk '{print \$4}' | grep -q -E '[:.]'"${PORT}"'\$'; then
-    echo "!!! 对外端口 ${PORT} 已经被占用：\$(ss -ltnp | grep -E '[:.]${PORT} ' | sed -E 's/ +/ /g' | cut -c1-120)。不动 Caddy"
+  # 1) 对外端口不能被 Caddy 以外的进程占着（caddy validate 不会实际绑定端口，查不出这个；
+  #    上一次就是后端占了 8446 导致 Caddy 起不来）。Caddy 自己在监听是正常的（上一次部署启用的）
+  HELD_BY=\$(sudo -n ss -ltnp | grep -E '[:.]${PORT} ' | grep -o 'users:(("[^"]*"' | grep -o '"[^"]*"' | tr -d '"' | sort -u | grep -v -x caddy | tr '\n' ' ')
+  if [ -n "\$HELD_BY" ]; then
+    echo "!!! 对外端口 ${PORT} 被 Caddy 以外的进程占着：\$HELD_BY。不动 Caddy"
     BACKUP=\$(sudo -n ls -1t /etc/caddy/Caddyfile.bak-* | head -1); sudo -n cp "\$BACKUP" /etc/caddy/Caddyfile
     echo "已还原 Caddyfile"; exit 1
   fi
