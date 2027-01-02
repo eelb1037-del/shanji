@@ -1,0 +1,12 @@
+{
+  "name": "shanji-sync-server",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "闪记跨端同步服务端（Node 24+，零依赖）",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/"
+  }
+}

@@ -1,0 +1,8 @@
+[Unit]
+Description=闪记同步数据库备份（从 aliyun-sh 拉到 M8）
+
+[Service]
+Type=oneshot
+ExecStart=%h/services/shanji-sync/deploy/backup-m8.sh
+# 网络不通时不要堆着重试；下一次 timer 再说
+Restart=no

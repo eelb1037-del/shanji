@@ -1,0 +1,7 @@
+# 本地测试和误操作留下的东西
+data/
+env
+node/
+*.db
+*.db-wal
+*.db-shm

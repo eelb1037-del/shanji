@@ -1,0 +1,25 @@
+[Unit]
+Description=闪记跨端同步服务端 (shanji-sync)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/services/shanji-sync
+# Token 在 env 文件里（权限 600，不进仓库）。服务只监听回环地址，TLS 由 Caddy 终止
+EnvironmentFile=%h/services/shanji-sync/env
+ExecStart=%h/services/shanji-sync/node/bin/node %h/services/shanji-sync/server.mjs
+Restart=on-failure
+RestartSec=3
+MemoryMax=256M
+# 只需要写自己的 data 目录
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%h/services/shanji-sync/data
+ProtectHome=read-only
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

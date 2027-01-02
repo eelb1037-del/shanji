@@ -1,0 +1,11 @@
+[Unit]
+Description=每天拉一次闪记同步数据库备份
+
+[Timer]
+# 每天凌晨 3:30 跑；错过的（比如关机时）开机后补跑一次
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
