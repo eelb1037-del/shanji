@@ -69,13 +69,15 @@ export function createApp({ store, token, authFailures = new Map(), now = () => 
   }
 
   // 限流按客户端 IP 计数。请求经过 Caddy 转发时 socket 地址永远是 127.0.0.1，
-  // 所以只在请求确实来自回环地址、且开了 trustProxy 时才认 X-Forwarded-For 的第一项——
-  // 服务只监听回环地址，能连上它的只有本机的反代，这个头不会是外面伪造的
+  // 所以只在请求确实来自回环地址、且开了 trustProxy 时才认 X-Forwarded-For——
+  // 且只认**末尾**一项：客户端可以自己带一个伪造的 X-Forwarded-For，Caddy 不会替换它，
+  // 而是把真实来源追加在后面（"<伪造>, <真实>"）。取第一项的话攻击者每次换个假头就能绕过限流
   function clientIp(req) {
     const remote = req.socket.remoteAddress || 'unknown';
     if (trustProxy && (remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1')) {
-      const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-      if (fwd) return fwd;
+      const parts = String(req.headers['x-forwarded-for'] || '').split(',');
+      const last = parts[parts.length - 1].trim();
+      if (last) return last;
     }
     return remote;
   }
@@ -96,8 +98,14 @@ export function createApp({ store, token, authFailures = new Map(), now = () => 
     return entry.count >= AUTH_MAX_FAILURES;
   }
 
+  // 记一次鉴权失败。表只按 IP 增长：公网上被多 IP 扫描时过期条目没人删会一直占着内存，
+  // 所以超过 AUTH_TABLE_MAX 条时顺手把过期的清掉
+  const AUTH_TABLE_MAX = 1000;
   function recordFailure(ip) {
     const t = now();
+    if (authFailures.size >= AUTH_TABLE_MAX) {
+      for (const [key, value] of authFailures) if (t - value.first >= AUTH_WINDOW_MS) authFailures.delete(key);
+    }
     const entry = authFailures.get(ip);
     if (entry && t - entry.first < AUTH_WINDOW_MS) entry.count += 1;
     else authFailures.set(ip, { first: t, count: 1 });
@@ -123,7 +131,14 @@ export function createApp({ store, token, authFailures = new Map(), now = () => 
         const raw = url.searchParams.get('since');
         const since = raw === null ? 0 : Number(raw);
         if (raw !== null && !/^\d+$/.test(raw)) throw new SyncError(400, 'since 必须是非负整数');
-        const page = store.changesSince(since);
+        // limit 可选；store 里会夹到 1..500
+        const rawLimit = url.searchParams.get('limit');
+        let limit;
+        if (rawLimit !== null) {
+          if (!/^\d+$/.test(rawLimit)) throw new SyncError(400, 'limit 必须是正整数');
+          limit = Number(rawLimit);
+        }
+        const page = store.changesSince(since, limit);
         return sendJson(res, 200, {
           ok: true, cursor: page.cursor, hasMore: page.hasMore, notes: page.notes, pins: page.pins,
         });

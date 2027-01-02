@@ -122,6 +122,25 @@ test('删除的墓碑挡住旧内容复活：另一台设备之后推来 baseRev
   assert.equal(r.serverNote.deleted, true);
 });
 
+test('恢复已删的笔记：带正确 baseRev 更新后 deleted 必须清掉、正文可读（曾经被悄悄吞掉）', () => {
+  const { store } = freshStore();
+  store.applyNote(note('a', 'v1'));
+  store.applyNote(note('a', '', { baseRev: 1, deleted: true, updatedAt: 5 }));
+  assert.equal(store.getNote('a').deleted, true);
+  const r = store.applyNote(note('a', '恢复的内容', { baseRev: 2, deleted: false, updatedAt: 6 }));
+  assert.equal(r.status, 'applied');
+  assert.equal(r.rev, 3);
+  const n = store.getNote('a');
+  assert.equal(n.deleted, false, '不再是墓碑');
+  assert.equal(n.deletedAt, null);
+  assert.equal(n.content, '恢复的内容', '正文读得出来');
+  assert.equal(store.health().noteCount, 1);
+  // 变更流里其它设备看到的也是恢复后的正文
+  const all = drain(store, 0);
+  assert.equal(all.notes[0].deleted, false);
+  assert.equal(all.notes[0].content, '恢复的内容');
+});
+
 test('删除一个服务端从没见过的 noteId 也记墓碑，之后的旧内容推不进来', () => {
   const { store } = freshStore();
   const r = store.applyNote(note('ghost', '', { baseRev: 0, deleted: true }));

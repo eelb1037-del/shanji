@@ -124,7 +124,8 @@ CADDY
   # restart 前的两道检查，任一不过就还原备份、不碰 Caddy：
   # 1) 对外端口不能被 Caddy 以外的进程占着（caddy validate 不会实际绑定端口，查不出这个；
   #    上一次就是后端占了 8446 导致 Caddy 起不来）。Caddy 自己在监听是正常的（上一次部署启用的）
-  HELD_BY=\$(sudo -n ss -ltnp | grep -E '[:.]${PORT} ' | grep -o 'users:(("[^"]*"' | grep -o '"[^"]*"' | tr -d '"' | sort -u | grep -v -x caddy | tr '\n' ' ')
+  # 末尾 || true 不能省：8446 上只有 Caddy 时 grep -v caddy 没有输出、退出码 1，set -e + pipefail 会让脚本死在这里
+  HELD_BY=\$(sudo -n ss -ltnp | grep -E '[:.]${PORT} ' | grep -o 'users:(("[^"]*"' | grep -o '"[^"]*"' | tr -d '"' | sort -u | grep -v -x caddy | tr '\n' ' ' || true)
   if [ -n "\$HELD_BY" ]; then
     echo "!!! 对外端口 ${PORT} 被 Caddy 以外的进程占着：\$HELD_BY。不动 Caddy"
     BACKUP=\$(sudo -n ls -1t /etc/caddy/Caddyfile.bak-* | head -1); sudo -n cp "\$BACKUP" /etc/caddy/Caddyfile

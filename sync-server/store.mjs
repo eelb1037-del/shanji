@@ -193,8 +193,10 @@ export class Store {
 
   #update(noteId, content, createdAt, updatedAt) {
     const seq = this.nextSeq();
-    // createdAt：客户端传了值就以客户端为准；传 null 就保留服务端已有的
-    this.db.prepare('UPDATE notes SET rev = rev + 1, seq = ?, content = ?, created_at = COALESCE(?, created_at), updated_at = ? WHERE note_id = ?')
+    // createdAt：客户端传了值就以客户端为准；传 null 就保留服务端已有的。
+    // deleted/deleted_at 必须一起清掉：带着正确 baseRev 来更新一篇已删的笔记就是「恢复」，
+    // 不清的话正文写进去了但读出来还是墓碑（content 被当成空），等于把这次恢复悄悄吞掉
+    this.db.prepare('UPDATE notes SET rev = rev + 1, seq = ?, content = ?, created_at = COALESCE(?, created_at), updated_at = ?, deleted = 0, deleted_at = NULL WHERE note_id = ?')
       .run(seq, content, createdAt, updatedAt, noteId);
   }
 

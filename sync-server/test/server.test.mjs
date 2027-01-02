@@ -78,10 +78,64 @@ test('经过反代（trustProxy）：限流按 X-Forwarded-For 的客户端 IP �
   // 你自己（5.6.7.8）带着正确 Token 照常进来
   const mine = await s.call('GET', '/api/v1/health', { headers: { ...AUTH, 'x-forwarded-for': '5.6.7.8' } });
   assert.equal(mine.status, 200);
-  // 多级代理的头：取第一项
+  // 多个项时按末尾一项算（第一项可能是客户端伪造的）：被限的是 10.0.0.1
   for (let i = 0; i < 10; i++) await s.call('GET', '/api/v1/health', { headers: { ...wrong, 'x-forwarded-for': '9.9.9.9, 10.0.0.1' } });
-  assert.equal((await s.call('GET', '/api/v1/health', { headers: { ...AUTH, 'x-forwarded-for': '9.9.9.9' } })).status, 401, '被限的是 9.9.9.9');
-  assert.equal((await s.call('GET', '/api/v1/health', { headers: { ...AUTH, 'x-forwarded-for': '10.0.0.1' } })).status, 200, '第二项不受影响');
+  assert.equal((await s.call('GET', '/api/v1/health', { headers: { ...AUTH, 'x-forwarded-for': '9.9.9.9, 10.0.0.1' } })).status, 401, '被限的是末尾的 10.0.0.1');
+  assert.equal((await s.call('GET', '/api/v1/health', { headers: { ...AUTH, 'x-forwarded-for': '10.0.0.1, 9.9.9.9' } })).status, 200, '换成末尾是别的来源就不受影响');
+});
+
+test('伪造 X-Forwarded-For 绕不过限流：Caddy 把真实来源追加在末尾，限流按末尾一项算', async (t) => {
+  const s = await start({ trustProxy: true }); t.after(s.close);
+  const wrong = { authorization: 'Bearer ' + 'b'.repeat(64) };
+  // 攻击者每次带一个不同的假 XFF，真实来源 203.0.113.9 被 Caddy 追加在末尾
+  let limited = 0;
+  for (let i = 0; i < 40; i++) {
+    const r = await s.call('GET', '/api/v1/health', { headers: { ...wrong, 'x-forwarded-for': `1.2.3.${i}, 203.0.113.9` } });
+    // 被限流的 IP 即使带错 Token 也还是 401，所以要换个办法看：用正确的 Token 试同一个来源
+  }
+  // 真实来源已被封：带正确 Token 也进不来
+  const mine = await s.call('GET', '/api/v1/health', { headers: { ...AUTH, 'x-forwarded-for': `9.9.9.9, 203.0.113.9` } });
+  assert.equal(mine.status, 401, '伪造前面的项不能让真实来源逃脱限流');
+  // 另一个真实来源不受影响
+  const other = await s.call('GET', '/api/v1/health', { headers: { ...AUTH, 'x-forwarded-for': `203.0.113.9, 198.51.100.7` } });
+  assert.equal(other.status, 200);
+});
+
+test('限流表超过 1000 条时清掉过期条目（公网多 IP 扫描不会让内存无限涨）', async (t) => {
+  let clock = 1_000_000;
+  const failures = new Map();
+  const { Store } = await import('../store.mjs');
+  const { createInsecureServerForTests } = await import('../server.mjs');
+  const store = Store.open(':memory:');
+  const { server } = createInsecureServerForTests({ store, token: TOKEN, now: () => clock, log: () => {}, trustProxy: true, authFailures: failures });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => { server.closeAllConnections?.(); server.close(r); }));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const wrong = { authorization: 'Bearer ' + 'b'.repeat(64) };
+  // 1001 个不同来源各失败一次，都还没过期
+  for (let i = 0; i < 1001; i++) {
+    await fetch(`${base}/api/v1/health`, { headers: { ...wrong, 'x-forwarded-for': `10.${Math.floor(i / 256)}.${i % 256}.1` } });
+  }
+  assert.ok(failures.size <= 1000, `表大小 ${failures.size}，应被压到 1000 以内`);
+  // 过期的会被清：时间前进后新失败触发清理
+  clock += 120_000;
+  await fetch(`${base}/api/v1/health`, { headers: { ...wrong, 'x-forwarded-for': '172.16.0.1' } });
+  assert.ok(failures.size <= 2, `过期清理后表大小 ${failures.size}`);
+});
+
+test('changes 的 limit 参数：透传给 store，非法值 400', async (t) => {
+  const s = await start(); t.after(s.close);
+  const note = (id) => ({ noteId: id, baseRev: 0, content: 'x', updatedAt: 1 });
+  await s.call('POST', '/api/v1/push', { headers: AUTH, body: { notes: [note('a'), note('b'), note('c')] } });
+  const one = await s.call('GET', '/api/v1/changes?since=0&limit=1', { headers: AUTH });
+  assert.equal(one.json.notes.length, 1);
+  assert.equal(one.json.hasMore, true);
+  assert.equal(one.json.cursor, 1);
+  const big = await s.call('GET', '/api/v1/changes?since=0&limit=99999', { headers: AUTH });
+  assert.equal(big.json.notes.length, 3, '超过上限被夹到 500');
+  for (const bad of ['-1', 'abc', '1.5']) {
+    assert.equal((await s.call(`GET`, `/api/v1/changes?since=0&limit=${bad}`, { headers: AUTH })).status, 400, `limit=${bad}`);
+  }
 });
 
 test('没开 trustProxy 时忽略 X-Forwarded-For：伪造这个头绕不过限流', async (t) => {
