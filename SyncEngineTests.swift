@@ -120,6 +120,23 @@ extension RunTests {
             check(p.actions["a"] == .writeRemote(content: "远端新", preferFile: "a.md", createdAt: nil), "磁盘内容没变（只有内存草稿变了）→ 按接受远端处理；草稿保护由执行层负责")
         }
 
+        // ---- 连改两次：本机上一轮推上去的回声不算远端改动 ----
+        // 推送后 cursor 不前移，下一轮 changes 会把本机刚推的那条原样拉回来。以前它被当成「远端也改了」，
+        // 第二次编辑就被另存成冲突副本、本体回退到第一次的内容
+        do {
+            let st = state(["a": ns(rev: 3, hash: h("第一次改"))])
+            let p = plan(snap(contents: ["a": "第二次改"]), [remote("a", rev: 3, content: "第一次改")], [], st)
+            check(p.actions["a"] == .pushLocal, "自己的回声（rev 3 = 已确认的 rev 3）→ 照样推本地的新内容；实际：\(String(describing: p.actions["a"]))")
+            check(p.conflictIds.isEmpty, "不产生冲突副本")
+            check(p.states["a"]?.rev == 3, "推送前 rev 保持 3")
+            let q = plan(snap(contents: ["a": "第一次改"]), [remote("a", rev: 3, content: "第一次改")], [], st)
+            check(q.actions["a"] == nil, "本地没改 + 回声 → 什么都不做")
+            let r = plan(snap(contents: ["a": "第二次改"]), [remote("a", rev: 4, content: "别人的")], [], st)
+            check(r.actions["a"] == .conflictThenWriteRemote(content: "别人的", preferFile: nil, createdAt: nil), "远端 rev 确实更新了才是真的冲突")
+            let s = plan(snap(contents: [:]), [remote("a", rev: 3, content: "第一次改")], [], st)
+            check(s.actions["a"] == .pushDelete, "本地删了 + 回声 → 推墓碑（原来靠专门的一格，现在由同一条规则覆盖）")
+        }
+
         // ---- 远端删除 ----
         do {
             let st = state(["a": ns(rev: 1, hash: h("旧"))])
@@ -334,6 +351,25 @@ extension RunTests {
             check(server.pushes.count == pushesBefore, "只拉不推：这一轮没有新的 push")
             check(r2.ok && content(store, id) == "我的新笔记\n鸿蒙改的\n", "鸿蒙的改动拉下来写进了本地文件")
             check(c.state.notes[id]?.rev == 2, "本地状态 rev 对齐到 2")
+        }
+
+        // 1b. 连改两次，中间各同步一轮：第二轮拉到的是本机自己刚推的那条，不能当成远端改动
+        //     （以前会把第二次编辑另存成冲突副本、本体回退到第一次的内容——正常打字就会撞上）
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let store = makeStore(dir); let server = FakeServer(); let c = makeCoordinator(store, server)
+            let id = write(store, "日记", "第一次写")!
+            check(run(c).ok, "第一轮推上去")
+            store.select(id); store.draft = "日记\n第二次写\n"; _ = store.saveNow(id: id)
+            let r = run(c)
+            check(r.ok, "第二轮成功：\(r.error ?? r.summary)")
+            check(content(store, id) == "日记\n第二次写\n", "本体就是第二次的内容，没有被回退")
+            check(note(store, titled: "日记（冲突副本）") == nil, "没有产生冲突副本")
+            check(server.rows[id]?.content == "日记\n第二次写\n" && server.rows[id]?.rev == 2, "服务端是第二次的内容，rev=2")
+            check(r.summary == "推送 1 项（已推 1 项）", "汇总只有推送：\(r.summary)")
+            // 第三轮：回声已经被上一轮的 cursor 越过，什么都不做
+            let r3 = run(c)
+            check(r3.ok && r3.summary == "已是最新", "第三轮已是最新：\(r3.summary)")
         }
 
         // 2. 两端离线各改一次 → 冲突副本，零丢字

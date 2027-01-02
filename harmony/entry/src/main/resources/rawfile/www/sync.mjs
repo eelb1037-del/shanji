@@ -152,7 +152,10 @@ export function computePlan({ snapshot, remoteNotes = [], remotePins = [], state
     const exists = localHash !== undefined;
     const localChanged = exists && (st.rev === 0 || st.sha256 !== localHash || st.deleted);
     const localDeleted = !exists && st.rev > 0 && !st.deleted;
-    const rn = remoteById[noteId];
+    // 远端这条不比我上次确认的新（rev ≤ st.rev）：多半是本机上一轮推上去的回声，也可能是更旧的版本。
+    // 当作「远端没提」——否则本机连改两次，第二次就会被自己的回声判成冲突
+    const rnRaw = remoteById[noteId];
+    const rn = rnRaw && !(st.rev > 0 && rnRaw.rev <= st.rev) ? rnRaw : undefined;
     const remoteHash = rn ? contentHash(rn.content) : undefined;
 
     let action = null;
@@ -166,10 +169,8 @@ export function computePlan({ snapshot, remoteNotes = [], remotePins = [], state
       else if (!localChanged) action = null;
       else action = { type: 'pushLocal' };
     } else if (remoteIsContent) {
-      if (!exists && localDeleted && rn.rev <= st.rev) {
-        // 本地删了，远端还是上次见过的版本：本地删除赢，推墓碑（不能把用户刚删的复活）
-        action = { type: 'pushDelete' }; next = { rev: st.rev, sha256: '', deleted: true, updatedAt: now };
-      } else if (!exists) {
+      if (!exists) {
+        // 本地没有：拉下来。本地删了但远端又改了（rn.rev > st.rev）也走这里——另一端在我删之后又编辑了，以远端为准
         action = { type: 'writeRemote', content: rn.content, preferFile: null, createdAt: rn.createdAt };
         next = { rev: rn.rev, sha256: remoteHash, deleted: false, updatedAt: rn.updatedAt };
       } else if (!localChanged) {

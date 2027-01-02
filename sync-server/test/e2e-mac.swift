@@ -54,11 +54,24 @@ func mainE2E() async throws {
     ck(r.ok && content(id) == "端到端测试\n服务端改的\n", "Mac 拉下了服务端的改动")
     ck(store.isPinned(id), "置顶也同步过来了")
 
+    print("2b. 连改两次，中间各同步一轮：第二次不能被本机刚推的那条判成冲突")
+    try! store.syncWrite(content: "端到端测试\nMac 第一次改\n", noteId: id, fileName: "x", createdAt: nil)
+    r = await coord.runOnce()
+    ck(r.ok, "改一次后推上去：\(r.error ?? r.summary)")
+    try! store.syncWrite(content: "端到端测试\nMac 第二次改\n", noteId: id, fileName: "x", createdAt: nil)
+    r = await coord.runOnce()
+    ck(r.ok, "再改一次后推上去：\(r.error ?? r.summary)")
+    let afterTwice = try await client.changes(since: 0)
+    ck(afterTwice.notes.contains { $0.noteId == id && $0.content == "端到端测试\nMac 第二次改\n" && $0.rev == 4 },
+       "服务端是第二次的内容，rev=4：\(afterTwice.notes.filter { $0.noteId == id }.map { "rev \($0.rev) deleted=\($0.deleted)" })")
+    ck(content(id) == "端到端测试\nMac 第二次改\n", "本体就是第二次的内容，没有被回退")
+    ck(!store.notes.contains { $0.title.contains("冲突副本") }, "没有产生冲突副本")
+
     print("4. 冲突：Mac 改、服务端也改")
     // Mac 改本地（直接写文件，模拟保存）
     try! store.syncWrite(content: "端到端测试\nMac 离线改的\n", noteId: id, fileName: "x", createdAt: nil)
-    // 服务端被另一端改（baseRev=2）
-    req.httpBody = try! JSONEncoder().encode(SyncPushRequest(deviceId: "e2e-other", notes: [SyncPushNote(noteId: id, baseRev: 2, content: "端到端测试\n服务端又改的\n", createdAt: nil, updatedAt: 1_760_001_000_000, deleted: false)], pins: []))
+    // 服务端被另一端改（baseRev=4）
+    req.httpBody = try! JSONEncoder().encode(SyncPushRequest(deviceId: "e2e-other", notes: [SyncPushNote(noteId: id, baseRev: 4, content: "端到端测试\n服务端又改的\n", createdAt: nil, updatedAt: 1_760_001_000_000, deleted: false)], pins: []))
     _ = try! await URLSession.shared.data(for: req)
     r = await coord.runOnce()
     ck(r.ok, "冲突轮：\(r.error ?? r.summary)")

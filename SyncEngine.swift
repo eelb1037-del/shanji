@@ -422,7 +422,12 @@ enum SyncPlanner {
                 return st.rev == 0 || st.sha256 != localHash || st.deleted
             }()
             let localDeleted = !exists && st.rev > 0 && !st.deleted
-            let rn = remoteById[noteId]
+            // 远端这条不比我上次确认的新（rev ≤ st.rev）：多半是本机上一轮推上去的回声，也可能是更旧的版本。
+            // 当作「远端没提」——否则本机连改两次，第二次就会被自己的回声判成冲突
+            let rn: SyncRemoteNote? = {
+                guard let raw = remoteById[noteId] else { return nil }
+                return (st.rev > 0 && raw.rev <= st.rev) ? nil : raw
+            }()
             let remoteHash = rn.map { SyncHash.sha256($0.content) }
 
             let action: SyncNoteAction
@@ -433,7 +438,7 @@ enum SyncPlanner {
                 // 本地没有、远端没有、也不是本地删的：什么都不做（可能是只在 pins 里出现过的 id）
                 action = .none
             case (false, _, true, nil):
-                // 本地删了：推删除
+                // 本地删了（且远端没有更新的版本）：推删除。不能拉回来——那会把用户刚删的笔记复活
                 action = .pushDelete
                 newState = SyncNoteState(rev: st.rev, sha256: "", deleted: true, updatedAt: now)
             case (true, false, _, nil):
@@ -443,13 +448,8 @@ enum SyncPlanner {
                 // 本地新笔记或改过：推上去
                 action = .pushLocal
             // ---- 远端是正文 ----
-            case (false, _, _, false) where localDeleted && rn!.rev <= st.rev:
-                // 本地删了，远端这条还是上次见过的版本（没有新改动）：本地删除赢，推墓碑。
-                // 不能拉回来——那会把用户刚删的笔记复活
-                action = .pushDelete
-                newState = SyncNoteState(rev: st.rev, sha256: "", deleted: true, updatedAt: now)
             case (false, _, _, false):
-                // 本地没有（或本地删了但远端又改过）：拉下来。后者是「另一端在我删之后又编辑了」，以远端为准
+                // 本地没有，或本地删了但远端又改了（rn.rev > st.rev，上面没被滤掉）：拉下来，以远端为准
                 action = .writeRemote(content: rn!.content, preferFile: nil, createdAt: rn!.createdAt)
                 newState = SyncNoteState(rev: rn!.rev, sha256: remoteHash!, deleted: false, updatedAt: rn!.updatedAt)
             case (true, false, _, false):

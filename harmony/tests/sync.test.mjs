@@ -83,6 +83,22 @@ test('冲突：两边都改且不同 → 另存 + 接远端；远端删、本地
   assert.deepEqual(q.trashIds, ['a']);
 });
 
+test('连改两次：本机上一轮推的回声不算远端改动，不产生冲突副本', () => {
+  // 推送后 cursor 不前移，下一轮 changes 会把本机刚推的那条原样拉回来。
+  // 以前它被当成「远端也改了」，第二次编辑就被另存成冲突副本、本体回退到第一次的内容
+  const st = state({ a: ns(3, h('第一次改')) });
+  const p = plan(snap({ a: '第二次改' }), [remote('a', 3, '第一次改')], [], st);
+  assert.deepEqual(p.actions.a, { type: 'pushLocal' }, '自己的回声（rev 3 = 已确认的 rev 3）→ 照样推本地的新内容');
+  assert.deepEqual(p.conflictIds, [], '不产生冲突副本');
+  assert.equal(p.notes.a.rev, 3, '推送前 rev 保持 3');
+  const q = plan(snap({ a: '第一次改' }), [remote('a', 3, '第一次改')], [], st);
+  assert.equal(q.actions.a, undefined, '本地没改 + 回声 → 什么都不做');
+  const r = plan(snap({ a: '第二次改' }), [remote('a', 4, '别人的')], [], st);
+  assert.equal(r.actions.a.type, 'conflictThenWriteRemote', '远端 rev 确实更新了才是真的冲突');
+  const s = plan(snap({}), [remote('a', 3, '第一次改')], [], st);
+  assert.deepEqual(s.actions.a, { type: 'pushDelete' }, '本地删了 + 回声 → 推墓碑（原来靠专门的一格，现在由同一条规则覆盖）');
+});
+
 test('本地删了、远端正文未改 → 推墓碑（不复活）；远端又改了 → 拉回来', () => {
   const st = state({ a: ns(1, h('旧')) });
   const p = plan(snap({}), [remote('a', 1, '旧')], [], st);
