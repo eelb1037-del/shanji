@@ -171,3 +171,248 @@ extension RunTests {
         check(SyncHash.sha256("x") != SyncHash.sha256("y"), "不同内容哈希不同")
     }
 }
+
+// MARK: - 协调器端到端：真实 NoteStore（临时目录）+ 内存里忠实于 store.mjs 语义的模拟服务端
+
+extension RunTests {
+    /// 内存里的服务端。乐观锁、删除墓碑、幂等重试、置顶 LWW、变更流「每条目只留最新」都和 store.mjs 一致
+    final class FakeServer {
+        struct Row { var rev: Int; var content: String; var deleted: Bool; var createdAt: Int64?; var updatedAt: Int64; var seq: Int }
+        struct Pin { var pinned: Bool; var updatedAt: Int64; var seq: Int }
+        var rows: [String: Row] = [:]
+        var pins: [String: Pin] = [:]
+        var seq = 0
+        var pushes: [SyncPushRequest] = []
+        var failing = false
+
+        private func remote(_ id: String) -> SyncRemoteNote {
+            let r = rows[id]!
+            return SyncRemoteNote(noteId: id, rev: r.rev, seq: r.seq, content: r.deleted ? "" : r.content,
+                                  createdAt: r.createdAt, updatedAt: r.updatedAt, deleted: r.deleted, deletedAt: r.deleted ? r.updatedAt : nil)
+        }
+        func otherDevice(_ id: String, content: String, at t: Int64) {
+            seq += 1
+            rows[id] = Row(rev: (rows[id]?.rev ?? 0) + 1, content: content, deleted: false, createdAt: rows[id]?.createdAt ?? t, updatedAt: t, seq: seq)
+        }
+        func otherDeviceDelete(_ id: String, at t: Int64) {
+            seq += 1
+            rows[id] = Row(rev: (rows[id]?.rev ?? 0) + 1, content: "", deleted: true, createdAt: rows[id]?.createdAt, updatedAt: t, seq: seq)
+        }
+        func otherDevicePin(_ id: String, _ on: Bool, at t: Int64) {
+            seq += 1
+            pins[id] = Pin(pinned: on, updatedAt: t, seq: seq)
+        }
+        func changes(since: Int) -> SyncChangesResponse {
+            let notes = rows.filter { $0.value.seq > since }.map { remote($0.key) }.sorted { $0.seq < $1.seq }
+            let pinsOut = pins.filter { $0.value.seq > since }
+                .map { SyncRemotePin(noteId: $0.key, pinned: $0.value.pinned, updatedAt: $0.value.updatedAt, seq: $0.value.seq) }
+                .sorted { $0.seq < $1.seq }
+            return SyncChangesResponse(ok: true, cursor: seq, hasMore: false, notes: notes, pins: pinsOut)
+        }
+        func push(_ req: SyncPushRequest) -> SyncPushResponse {
+            pushes.append(req)
+            var outNotes: [SyncPushResultNote] = []
+            for n in req.notes {
+                let existing = rows[n.noteId]
+                if existing == nil {
+                    if n.baseRev != 0 {
+                        outNotes.append(.init(status: "conflict", noteId: n.noteId, rev: nil, seq: nil, serverNote: nil, message: nil)); continue
+                    }
+                    seq += 1
+                    rows[n.noteId] = Row(rev: 1, content: n.deleted ? "" : n.content, deleted: n.deleted, createdAt: n.createdAt, updatedAt: n.updatedAt, seq: seq)
+                    outNotes.append(.init(status: "applied", noteId: n.noteId, rev: 1, seq: seq, serverNote: nil, message: nil))
+                } else if existing!.rev == n.baseRev {
+                    seq += 1
+                    rows[n.noteId] = Row(rev: n.baseRev + 1, content: n.deleted ? "" : n.content, deleted: n.deleted,
+                                         createdAt: n.createdAt ?? existing!.createdAt, updatedAt: n.updatedAt, seq: seq)
+                    outNotes.append(.init(status: "applied", noteId: n.noteId, rev: n.baseRev + 1, seq: seq, serverNote: nil, message: nil))
+                } else if existing!.deleted == n.deleted && (n.deleted || existing!.content == n.content) {
+                    outNotes.append(.init(status: "applied", noteId: n.noteId, rev: existing!.rev, seq: existing!.seq, serverNote: nil, message: nil))
+                } else {
+                    outNotes.append(.init(status: "conflict", noteId: n.noteId, rev: nil, seq: nil, serverNote: remote(n.noteId), message: nil))
+                }
+            }
+            var outPins: [SyncPushResultPin] = []
+            for p in req.pins {
+                let e = pins[p.noteId]
+                if let e, p.updatedAt < e.updatedAt || (p.updatedAt == e.updatedAt && !p.pinned) {
+                    outPins.append(.init(status: "applied", noteId: p.noteId, pinned: e.pinned, updatedAt: e.updatedAt, seq: e.seq, message: nil))
+                } else if let e, e.pinned == p.pinned && e.updatedAt == p.updatedAt {
+                    outPins.append(.init(status: "applied", noteId: p.noteId, pinned: e.pinned, updatedAt: e.updatedAt, seq: e.seq, message: nil))
+                } else {
+                    seq += 1
+                    pins[p.noteId] = Pin(pinned: p.pinned, updatedAt: p.updatedAt, seq: seq)
+                    outPins.append(.init(status: "applied", noteId: p.noteId, pinned: p.pinned, updatedAt: p.updatedAt, seq: seq, message: nil))
+                }
+            }
+            return SyncPushResponse(ok: true, notes: outNotes, pins: outPins)
+        }
+    }
+
+    struct SyncHealthBody: Encodable { let ok: Bool; let protocolVersion: Int; let cursor: Int; let noteCount: Int }
+
+    static func wire(_ client: SyncClient, to server: FakeServer) {
+        client.interceptor = { req in
+            if server.failing { return (503, Data(#"{"ok":false,"error":"down"}"#.utf8)) }
+            let url = req.url!
+            if url.path.hasSuffix("/api/v1/health") {
+                let count = server.rows.values.filter { !$0.deleted }.count
+                return (200, try! JSONEncoder().encode(SyncHealthBody(ok: true, protocolVersion: 1, cursor: server.seq, noteCount: count)))
+            }
+            if url.path.hasSuffix("/api/v1/changes") {
+                let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+                let since = Int(comps.queryItems?.first(where: { $0.name == "since" })?.value ?? "0") ?? 0
+                return (200, try! JSONEncoder().encode(server.changes(since: since)))
+            }
+            if url.path.hasSuffix("/api/v1/push") {
+                let push = try! JSONDecoder().decode(SyncPushRequest.self, from: req.httpBody ?? Data())
+                return (200, try! JSONEncoder().encode(server.push(push)))
+            }
+            return (404, Data())
+        }
+    }
+
+    @MainActor
+    static func syncCoordinatorTests(check: (Bool, String) -> Void, log: (String) -> Void) {
+        log("\n=== 同步协调器（真实 NoteStore + 模拟服务端）")
+        let fm = FileManager.default
+        var clock: Int64 = 1_760_000_000_000
+        func tempDir() -> URL {
+            let d = fm.temporaryDirectory.appendingPathComponent("shanji-sync-\(UUID().uuidString)", isDirectory: true)
+            try! fm.createDirectory(at: d, withIntermediateDirectories: true)
+            return d
+        }
+        func makeStore(_ dir: URL) -> NoteStore {
+            let s = NoteStore(directory: dir, defaults: MemoryDefaults())
+            s.showsSaveFailureAlert = false
+            s.trashHandler = { url in try fm.removeItem(at: url) }
+            return s
+        }
+        func makeCoordinator(_ store: NoteStore, _ server: FakeServer) -> SyncCoordinator {
+            let client = SyncClient(baseURL: URL(string: "https://sync.example")!, token: String(repeating: "a", count: 64))
+            wire(client, to: server)
+            let c = try! SyncCoordinator(store: store, client: client,
+                                         stateURL: store.syncFolder.appendingPathComponent(".shanji-sync.json"), deviceId: "mac-test")
+            c.now = { clock }
+            return c
+        }
+        func content(_ store: NoteStore, _ id: String) -> String? {
+            guard let url = store.syncNoteURLs()?[id] else { return nil }
+            return try? store.readNoteFile(url)
+        }
+        func note(_ store: NoteStore, titled title: String) -> String? { store.notes.first { $0.title == title }?.id }
+        /// 新建一篇、写内容、保存
+        func write(_ store: NoteStore, _ title: String, _ body: String) -> String? {
+            _ = store.createNote(titled: title)
+            guard let id = note(store, titled: title) else { return nil }
+            store.select(id); store.draft = "\(title)\n\(body)\n"; _ = store.saveNow(id: id)
+            return id
+        }
+        /// 在主线程上等一轮同步跑完：泵 RunLoop 让 @MainActor 的 Task 能执行（不能用 semaphore 阻塞主线程，会死锁）
+        func run(_ c: SyncCoordinator) -> SyncRunResult {
+            var result: SyncRunResult?
+            Task { @MainActor in result = await c.runOnce() }
+            let deadline = Date().addingTimeInterval(10)
+            while result == nil && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+            }
+            return result ?? SyncRunResult(ok: false, summary: "超时", error: "测试等了 10 秒同步没结束")
+        }
+
+        // 1. 本地新建 → 推上去；另一台设备改 → 拉下来
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let store = makeStore(dir); let server = FakeServer(); let c = makeCoordinator(store, server)
+            let id = write(store, "我的新笔记", "第一行")!
+            let r = run(c)
+            check(r.ok, "第一轮成功：\(r.error ?? r.summary)")
+            check(server.rows[id]?.content == "我的新笔记\n第一行\n" && server.rows[id]?.rev == 1, "本地新建的笔记推到服务端，rev=1")
+            clock += 1000
+            server.otherDevice(id, content: "我的新笔记\n鸿蒙改的\n", at: clock)
+            let pushesBefore = server.pushes.count
+            let r2 = run(c)
+            check(server.pushes.count == pushesBefore, "只拉不推：这一轮没有新的 push")
+            check(r2.ok && content(store, id) == "我的新笔记\n鸿蒙改的\n", "鸿蒙的改动拉下来写进了本地文件")
+            check(c.state.notes[id]?.rev == 2, "本地状态 rev 对齐到 2")
+        }
+
+        // 2. 两端离线各改一次 → 冲突副本，零丢字
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let store = makeStore(dir); let server = FakeServer(); let c = makeCoordinator(store, server)
+            let id = write(store, "共享笔记", "初始")!
+            _ = run(c)
+            clock += 1000
+            server.otherDevice(id, content: "共享笔记\n鸿蒙改的\n", at: clock)
+            store.select(id); store.draft = "共享笔记\nMac 改的\n"; _ = store.saveNow(id: id)
+            let r = run(c)
+            check(r.ok, "冲突轮成功：\(r.error ?? r.summary)")
+            check(content(store, id) == "共享笔记\n鸿蒙改的\n", "本体接了远端版本")
+            let copyId = note(store, titled: "共享笔记（冲突副本）")
+            check(copyId != nil && content(store, copyId!) == "共享笔记（冲突副本）\nMac 改的\n", "本地版本另存成冲突副本，内容一字不丢")
+            check(server.rows[copyId!]?.content == "共享笔记（冲突副本）\nMac 改的\n", "冲突副本推到了服务端（鸿蒙也能看到）")
+        }
+
+        // 3. 远端删除 → 本地没了；本地删除 → 服务端墓碑
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let store = makeStore(dir); let server = FakeServer(); let c = makeCoordinator(store, server)
+            let a = write(store, "要被鸿蒙删的", "x")!
+            let b = write(store, "Mac 要删的", "y")!
+            _ = run(c)
+            clock += 1000
+            server.otherDeviceDelete(a, at: clock)
+            store.select(b); store.delete(id: b)
+            let r = run(c)
+            check(r.ok, "删除轮成功：\(r.error ?? r.summary)")
+            check(content(store, a) == nil, "鸿蒙删的，本地也没了（a 的动作：\(String(describing: c.debugLastPlan?.actions[a]))）")
+            check(server.rows[b]?.deleted == true, "Mac 删的，服务端是墓碑（b 的动作：\(String(describing: c.debugLastPlan?.actions[b]))；b 的状态：\(String(describing: c.state.notes[b]))；最后一次 push：\(String(describing: server.pushes.last?.notes.map { ($0.noteId, $0.deleted) }))）")
+            check(c.state.notes[a]?.deleted == true && c.state.notes[b]?.deleted == true, "两边都是墓碑状态")
+        }
+
+        // 4. 断网时写，恢复后补推；期间本地写作不受影响
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let store = makeStore(dir); let server = FakeServer(); let c = makeCoordinator(store, server)
+            server.failing = true
+            let id = write(store, "离线写的", "z")!
+            let r1 = run(c)
+            check(!r1.ok && r1.error != nil, "断网时同步报失败，不崩：\(r1.error ?? "")")
+            check(content(store, id) == "离线写的\nz\n", "本地笔记完好")
+            server.failing = false
+            let r2 = run(c)
+            check(r2.ok && server.rows[id] != nil, "恢复后补推上去")
+        }
+
+        // 5. 置顶双向
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let store = makeStore(dir); let server = FakeServer(); let c = makeCoordinator(store, server)
+            let id = write(store, "置顶测试", "p")!
+            _ = run(c)
+            clock += 1000
+            server.otherDevicePin(id, true, at: clock)
+            _ = run(c)
+            check(store.isPinned(id) && c.state.pins[id]?.pinned == true, "鸿蒙置顶 → Mac 置顶")
+            store.togglePin(id)
+            clock += 1000
+            _ = run(c)
+            check(server.pins[id]?.pinned == false, "Mac 取消置顶 → 服务端也是未置顶")
+        }
+
+        // 6. 备份 ZIP 不包含同步状态
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let store = makeStore(dir); let server = FakeServer(); let c = makeCoordinator(store, server)
+            _ = write(store, "备份测试", "b")
+            _ = run(c)
+            let dest = dir.appendingPathComponent("闪记备份-test.zip")
+            check(store.exportBackupSync(to: dest), "导出备份成功")
+            // ZIP 的中央目录里文件名是明文存的：直接在字节里找，不依赖子进程的输出管道
+            let zipBytes = (try? Data(contentsOf: dest)) ?? Data()
+            let names = String(decoding: zipBytes, as: UTF8.self)
+            check(!names.contains(".shanji-sync.json"), "备份 ZIP 不包含 .shanji-sync.json")
+            check(names.contains("备份测试.md"), "备份里有笔记正文（确认确实读到了 ZIP 的目录）")
+        }
+    }
+}

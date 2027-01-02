@@ -487,7 +487,7 @@ final class NoteStore: ObservableObject {
 
     private var pinsURL: URL { folder.appendingPathComponent(".pins.json") }
 
-    private func readManifest(in folder: URL) throws -> VaultManifest {
+    func readManifest(in folder: URL) throws -> VaultManifest {
         let url = folder.appendingPathComponent(".shanji.json")
         let data = FileManager.default.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil
         return try VaultManifest(data: data)
@@ -498,7 +498,7 @@ final class NoteStore: ObservableObject {
         else { try data.write(to: url, options: .atomic) }
     }
 
-    private func writeVaultManifest() throws {
+    func writeVaultManifest() throws {
         guard !manifestWriteBlocked else { throw VaultFormatError.invalid("清单不可写，已停止 v0 降级覆盖") }
         guard var manifest = vaultManifest else { throw VaultFormatError.invalid("Vault 清单尚未读取") }
         let data = try manifest.serialized()
@@ -612,6 +612,8 @@ final class NoteStore: ObservableObject {
             if paths.contains(url.resolvingSymlinksInPath().standardizedFileURL.path) { continue }
             if url.pathExtension.lowercased() == "zip",
                name.hasPrefix("闪记备份-") || name.hasPrefix(".shanji-backup-") { continue }
+            // 同步状态是设备本地的游标和哈希，换一台机器/换一个库就没意义了；Token 不在这个文件里，但也不该随备份扩散
+            if name == ".shanji-sync.json" { continue }
             let copy = target.appendingPathComponent(name)
             if values.isDirectory == true {
                 try fm.createDirectory(at: copy, withIntermediateDirectories: false)
@@ -625,7 +627,7 @@ final class NoteStore: ObservableObject {
     // MARK: 读取
 
     /// 笔记目录下的 .md 文件。读不到目录时抛错——调用方不能把它当成「没有笔记」
-    private func listNoteFiles(in folder: URL) throws -> [URL] {
+    func listNoteFiles(in folder: URL) throws -> [URL] {
         let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey])
         return files.filter { $0.pathExtension == "md" }
     }
@@ -737,7 +739,7 @@ final class NoteStore: ObservableObject {
 
     /// coordinator:成批读的时候传 prepare 用的那一个。嵌套的 coordinate 必须用同一个实例才快
     /// (换一个新实例就退回每篇一次完整协调,实测 0.6 毫秒)
-    private func readNoteFile(_ url: URL, coordinator: NSFileCoordinator? = nil) throws -> String {
+    func readNoteFile(_ url: URL, coordinator: NSFileCoordinator? = nil) throws -> String {
         var coordError: NSError?
         var readResult: Result<String, Error>?
         let coordinator = coordinator ?? NSFileCoordinator(filePresenter: nil)
@@ -754,7 +756,7 @@ final class NoteStore: ObservableObject {
         throw coordError ?? CocoaError(.fileReadUnknown)
     }
 
-    private func writeNoteFile(_ content: String, to url: URL) throws {
+    func writeNoteFile(_ content: String, to url: URL) throws {
         var coordError: NSError?
         var writeError: Error?
         let coordinator = NSFileCoordinator(filePresenter: nil)
@@ -1487,3 +1489,114 @@ final class NoteStore: ObservableObject {
     }
 }
 
+
+// MARK: - 同步扩展点（给 SyncEngine 用）
+//
+// 原则：同步引擎不直接改 NoteStore 的任何缓存。远端来的内容一律先原子写到磁盘，再走 syncExternalEdits()
+// 这条已被大量测试覆盖的路径让 NoteStore 自己吸收——和「别的编辑器改了文件」完全一样。
+// 这里只开放同步需要的最少几个入口。
+
+extension NoteStore {
+    /// 同步用的目录 / 清单 / 置顶访问
+    var syncFolder: URL { folder }
+    var syncPinnedIds: Set<String> { pinnedIds }
+
+    /// 列出当前库里的全部笔记：noteId → 文件 URL。清单坏了返回 nil（同步不能在清单不可用时写任何东西）
+    func syncNoteURLs() -> [String: URL]? {
+        guard let files = try? listNoteFiles(in: folder), var manifest = try? readManifest(in: folder) else { return nil }
+        return try? manifest.locate(files: files)
+    }
+
+    /// 当前笔记是否有未保存的改动。有同步就不能碰它的磁盘文件
+    var syncCurrentHasUnsavedDraft: Bool {
+        guard let id = selectedId, let cached = contentCache[id] else { return false }
+        return draft != cached
+    }
+
+    /// 把远端正文落到磁盘并让 NoteStore 吸收。不打断当前选中的笔记。
+    /// - noteId 已存在：覆盖原文件（当前笔记有未保存草稿时拒绝——调用方要先走冲突副本）
+    /// - noteId 不存在：按 fileName 新建并登记清单
+    /// 返回实际写入的文件名
+    @discardableResult
+    func syncWrite(content: String, noteId: String, fileName: String, createdAt: Int64?) throws -> String {
+        guard vaultManifest != nil, !manifestWriteBlocked else {
+            throw VaultFormatError.invalid("Vault 清单不可用，同步拒绝写入")
+        }
+        let fm = FileManager.default
+        if let existing = syncNoteURLs()?[noteId] {
+            if noteId == selectedId && syncCurrentHasUnsavedDraft {
+                throw VaultFormatError.invalid("正在编辑的笔记不能被同步覆盖")
+            }
+            try writeNoteFile(content, to: existing)
+            syncRefreshAfterExternalChange()
+            return existing.lastPathComponent
+        }
+        // 新建：不切换选中笔记的 createFile
+        let base = syncUnusedFileBase(fileName)
+        let ext = "md"
+        let file = base + "." + ext
+        var manifest = vaultManifest!
+        let id = noteId
+        guard manifest.records[id] == nil else { throw VaultFormatError.invalid("noteId 已被占用") }
+        let url = folder.appendingPathComponent(file)
+        try Data(content.utf8).write(to: url, options: .withoutOverwriting)
+        let previous = manifest
+        do {
+            try manifest.register(id: id, file: file, createdAt: createdAt ?? Int64(Date().timeIntervalSince1970 * 1000))
+            vaultManifest = manifest
+            try writeVaultManifest()
+        } catch {
+            vaultManifest = previous
+            throw error
+        }
+        syncRefreshAfterExternalChange()
+        return file
+    }
+
+    /// 远端删除：移进废纸篓（保持「可找回」）。正在编辑且有草稿的笔记由调用方先另存
+    func syncTrash(noteId: String) throws {
+        guard let url = syncNoteURLs()?[noteId] else { return }
+        if noteId == selectedId && syncCurrentHasUnsavedDraft {
+            throw VaultFormatError.invalid("正在编辑的笔记不能被同步删除")
+        }
+        let trash: (URL) throws -> Void = trashHandler ?? { u in try FileManager.default.trashItem(at: u, resultingItemURL: nil) }
+        try trash(url)
+        syncRefreshAfterExternalChange()
+    }
+
+    /// 写置顶（远端赢了）。只改内存集合 + 原子写 .pins.json，不触发清单迁移
+    func syncApplyPins(_ pins: [String: Bool]) throws {
+        let before = pinnedIds
+        for (id, on) in pins {
+            guard VaultManifest.validId(id) else { continue }
+            if on { pinnedIds.insert(id) } else { pinnedIds.remove(id) }
+        }
+        if !savePins() {
+            pinnedIds = before
+            throw VaultFormatError.invalid("置顶写入失败：\(saveStatus)")
+        }
+        sortNotes()
+    }
+
+    /// 让 NoteStore 按既有路径吸收磁盘上的外部改动
+    func syncRefreshAfterExternalChange() {
+        syncExternalEdits()
+    }
+
+    /// 选一个没被占用的文件名 stem（和 unusedId 同样的规则，但同步进来的文件名可能带 -N 后缀）
+    private func syncUnusedFileBase(_ wanted: String) -> String {
+        let fm = FileManager.default
+        var stem = wanted.isEmpty ? "未命名" : wanted
+        var suffix = 2
+        func reserved(_ candidate: String) -> Bool {
+            let file = candidate + ".md"
+            return fm.fileExists(atPath: folder.appendingPathComponent(file).path)
+                || vaultManifest?.records.contains(where: { $0.value["file"] as? String == file }) == true
+        }
+        while reserved(stem) {
+            stem = "\(wanted)-\(suffix)"
+            suffix += 1
+        }
+        return stem
+    }
+}

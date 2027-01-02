@@ -1117,6 +1117,7 @@ struct RunTests {
 
         // 同步计划的纯逻辑测试在 SyncEngineTests.swift 里
         syncPlannerTests(check: check, log: log)
+        syncCoordinatorTests(check: check, log: log)
 
         if failures.isEmpty {
             print("✅ 全部 \(passed) 项测试通过")

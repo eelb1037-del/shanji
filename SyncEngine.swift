@@ -20,7 +20,7 @@ enum SyncProtocol {
     static let maxBatch = 500
 }
 
-struct SyncRemoteNote: Decodable, Equatable {
+struct SyncRemoteNote: Codable, Equatable {
     let noteId: String
     let rev: Int
     let seq: Int
@@ -31,14 +31,14 @@ struct SyncRemoteNote: Decodable, Equatable {
     let deletedAt: Int64?
 }
 
-struct SyncRemotePin: Decodable, Equatable {
+struct SyncRemotePin: Codable, Equatable {
     let noteId: String
     let pinned: Bool
     let updatedAt: Int64
     let seq: Int
 }
 
-struct SyncChangesResponse: Decodable {
+struct SyncChangesResponse: Codable {
     let ok: Bool
     let cursor: Int
     let hasMore: Bool
@@ -46,7 +46,7 @@ struct SyncChangesResponse: Decodable {
     let pins: [SyncRemotePin]
 }
 
-struct SyncPushNote: Encodable, Equatable {
+struct SyncPushNote: Codable, Equatable {
     let noteId: String
     let baseRev: Int
     let content: String
@@ -55,19 +55,19 @@ struct SyncPushNote: Encodable, Equatable {
     let deleted: Bool
 }
 
-struct SyncPushPin: Encodable, Equatable {
+struct SyncPushPin: Codable, Equatable {
     let noteId: String
     let pinned: Bool
     let updatedAt: Int64
 }
 
-struct SyncPushRequest: Encodable {
+struct SyncPushRequest: Codable {
     let deviceId: String
     let notes: [SyncPushNote]
     let pins: [SyncPushPin]
 }
 
-struct SyncPushResultNote: Decodable {
+struct SyncPushResultNote: Codable {
     let status: String          // applied | conflict | error
     let noteId: String
     let rev: Int?
@@ -76,7 +76,7 @@ struct SyncPushResultNote: Decodable {
     let message: String?
 }
 
-struct SyncPushResultPin: Decodable {
+struct SyncPushResultPin: Codable {
     let status: String
     let noteId: String
     let pinned: Bool?
@@ -85,7 +85,7 @@ struct SyncPushResultPin: Decodable {
     let message: String?
 }
 
-struct SyncPushResponse: Decodable {
+struct SyncPushResponse: Codable {
     let ok: Bool
     let notes: [SyncPushResultNote]
     let pins: [SyncPushResultPin]
@@ -431,8 +431,13 @@ enum SyncPlanner {
                 // 本地新笔记或改过：推上去
                 action = .pushLocal
             // ---- 远端是正文 ----
+            case (false, _, _, false) where localDeleted && rn!.rev <= st.rev:
+                // 本地删了，远端这条还是上次见过的版本（没有新改动）：本地删除赢，推墓碑。
+                // 不能拉回来——那会把用户刚删的笔记复活
+                action = .pushDelete
+                newState = SyncNoteState(rev: st.rev, sha256: "", deleted: true, updatedAt: now)
             case (false, _, _, false):
-                // 本地没有：拉下来
+                // 本地没有（或本地删了但远端又改过）：拉下来。后者是「另一端在我删之后又编辑了」，以远端为准
                 action = .writeRemote(content: rn!.content, preferFile: nil, createdAt: rn!.createdAt)
                 newState = SyncNoteState(rev: rn!.rev, sha256: remoteHash!, deleted: false, updatedAt: rn!.updatedAt)
             case (true, false, _, false):
@@ -514,5 +519,215 @@ enum SyncPlanner {
         if pushing > 0 { parts.append("推送 \(pushing) 项") }
         plan.summary = parts.isEmpty ? "已是最新" : parts.joined(separator: "，")
         return plan
+    }
+}
+
+// MARK: - 协调器
+
+/// 一轮同步的结果
+struct SyncRunResult {
+    var ok: Bool
+    var summary: String
+    var error: String?
+}
+
+/// 把 Scan → Pull → Plan → 执行 → Push 串起来。严格单飞：同一时刻只跑一轮。
+/// @MainActor：NoteStore 是主线程隔离的，碰它的地方必须在主线程；网络 await 期间主线程是让出的，UI 不卡
+@MainActor
+final class SyncCoordinator {
+    let store: NoteStore
+    let client: SyncClient
+    let stateURL: URL
+    private(set) var state: SyncStateFile
+    var deviceId: String { state.deviceId }
+    /// 测试注入：新 noteId 怎么生成
+    var makeId: () -> String = { VaultManifest.makeNoteId() }
+    /// 测试注入：当前时间（毫秒）
+    var now: () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
+    private var running = false
+    /// 最近一轮的结果，给设置页显示
+    private(set) var lastResult: SyncRunResult?
+    /// 上一轮的计划（测试诊断用）
+    private(set) var debugLastPlan: SyncPlan?
+
+    /// 读状态文件；不存在就新建（deviceId 用传入的或新生成）
+    init(store: NoteStore, client: SyncClient, stateURL: URL, deviceId: String) throws {
+        self.store = store
+        self.client = client
+        self.stateURL = stateURL
+        if let data = try? Data(contentsOf: stateURL) {
+            let decoded = try JSONDecoder().decode(SyncStateFile.self, from: data)
+            guard decoded.schemaVersion == SyncProtocol.version else {
+                throw SyncError.corruptState("schemaVersion \(decoded.schemaVersion) 不支持")
+            }
+            self.state = decoded
+        } else {
+            self.state = SyncStateFile.initial(deviceId: deviceId)
+        }
+    }
+
+    private func saveState() throws {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        var data = try enc.encode(state)
+        data.append(0x0A)
+        try data.write(to: stateURL, options: .atomic)
+    }
+
+    /// 扫描本地：读每篇正文算哈希，看哪些和上次确认的不一样
+    func scan() throws -> SyncLocalSnapshot {
+        guard let urls = store.syncNoteURLs() else { throw SyncError.io("Vault 清单不可用，本轮跳过") }
+        var files: [String: String] = [:]
+        var hashes: [String: String] = [:]
+        for (id, url) in urls {
+            files[id] = url.lastPathComponent
+            if let text = try? store.readNoteFile(url) { hashes[id] = SyncHash.sha256(text) }
+        }
+        var pins: [String: Int64] = [:]
+        for id in store.syncPinnedIds { pins[id] = state.pins[id]?.updatedAt ?? 0 }
+        var unsaved: Set<String> = []
+        if store.syncCurrentHasUnsavedDraft, let id = store.selectedId { unsaved.insert(id) }
+        return SyncLocalSnapshot(files: files, hashes: hashes, pins: pins, unsavedDraftIds: unsaved)
+    }
+
+    /// 跑一轮。失败不抛：把错误写进 lastResult，下一轮再试
+    @discardableResult
+    func runOnce() async -> SyncRunResult {
+        if running { return lastResult ?? SyncRunResult(ok: false, summary: "上一轮还没结束", error: nil) }
+        running = true
+        defer { running = false }
+        do {
+            let result = try await runOnceThrowing()
+            lastResult = result
+            return result
+        } catch let e as SyncError {
+            let r = SyncRunResult(ok: false, summary: "同步失败", error: e.errorDescription)
+            lastResult = r
+            return r
+        } catch {
+            let r = SyncRunResult(ok: false, summary: "同步失败", error: error.localizedDescription)
+            lastResult = r
+            return r
+        }
+    }
+
+    private func runOnceThrowing() async throws -> SyncRunResult {
+        guard let snapshot = try? scan() else { throw SyncError.io("读取本地笔记失败") }
+        let pulled = try await client.changes(since: state.cursor)
+        let plan = SyncPlanner.compute(snapshot: snapshot, remoteNotes: pulled.notes, remotePins: pulled.pins,
+                                       state: state, cursor: pulled.cursor, now: now())
+        debugLastPlan = plan
+
+        // 1) 冲突：本地版本另存为新笔记（新 noteId，之后推上去）
+        var conflictIds: [String: String] = [:]      // 原 noteId → 新 noteId
+        for noteId in plan.conflictIds {
+            guard let url = store.syncNoteURLs()?[noteId], let local = try? store.readNoteFile(url) else { continue }
+            let newId = makeId()
+            let copy = SyncPlanner.conflictContent(from: local)
+            let base = SyncPlanner.fileName(for: copy, fallback: noteId)
+            _ = try store.syncWrite(content: copy, noteId: newId, fileName: base, createdAt: nil)
+            conflictIds[noteId] = newId
+            state.notes[newId] = SyncNoteState(rev: 0, sha256: SyncHash.sha256(copy), deleted: false, updatedAt: now())
+        }
+
+        // 2) 远端正文落盘
+        for noteId in plan.writeIds {
+            guard let action = plan.actions[noteId] else { continue }
+            let content: String, prefer: String?, created: Int64?
+            switch action {
+            case .writeRemote(let c, let p, let cr), .conflictThenWriteRemote(let c, let p, let cr):
+                content = c; prefer = p; created = cr
+            default: continue
+            }
+            let base: String
+            if let prefer { base = (prefer as NSString).deletingPathExtension } else { base = SyncPlanner.fileName(for: content, fallback: noteId) }
+            try store.syncWrite(content: content, noteId: noteId, fileName: base, createdAt: created)
+        }
+
+        // 3) 远端删除
+        for noteId in plan.trashIds { try store.syncTrash(noteId: noteId) }
+
+        // 4) 置顶（远端赢了的部分）
+        if !plan.applyPins.isEmpty { try store.syncApplyPins(plan.applyPins) }
+
+        // 状态先落盘再推：推失败了下一轮还会重试这些（它们仍是 dirty）
+        state.notes = plan.states
+        state.pins = plan.pinStates
+        state.cursor = plan.cursor
+        try saveState()
+
+        // 5) 推送
+        var pushNotes: [SyncPushNote] = []
+        for noteId in plan.pushIds {
+            guard let action = plan.actions[noteId] else { continue }
+            let st = plan.states[noteId] ?? state.notes[noteId]
+            switch action {
+            case .pushLocal:
+                guard let url = store.syncNoteURLs()?[noteId], let text = try? store.readNoteFile(url) else { continue }
+                guard text.utf8.count <= SyncProtocol.maxContentBytes else { continue }
+                pushNotes.append(SyncPushNote(noteId: noteId, baseRev: st?.rev ?? 0, content: text, createdAt: nil,
+                                              updatedAt: now(), deleted: false))
+            case .pushDelete:
+                pushNotes.append(SyncPushNote(noteId: noteId, baseRev: st?.rev ?? 0, content: "", createdAt: nil,
+                                              updatedAt: st?.updatedAt ?? now(), deleted: true))
+            default: continue
+            }
+        }
+        // 冲突副本也推
+        for (_, newId) in conflictIds {
+            guard let url = store.syncNoteURLs()?[newId], let text = try? store.readNoteFile(url) else { continue }
+            pushNotes.append(SyncPushNote(noteId: newId, baseRev: 0, content: text, createdAt: nil, updatedAt: now(), deleted: false))
+        }
+        if pushNotes.count > SyncProtocol.maxBatch { pushNotes = Array(pushNotes.prefix(SyncProtocol.maxBatch)) }
+        var pushPins = plan.pushPins
+        if pushPins.count > SyncProtocol.maxBatch { pushPins = Array(pushPins.prefix(SyncProtocol.maxBatch)) }
+
+        var pushed = 0
+        if !pushNotes.isEmpty || !pushPins.isEmpty {
+            let req = SyncPushRequest(deviceId: state.deviceId, notes: pushNotes, pins: pushPins)
+            let resp = try await client.push(req)
+            for r in resp.notes {
+                let st = state.notes[r.noteId] ?? SyncNoteState(rev: 0, sha256: "", deleted: false, updatedAt: 0)
+                switch r.status {
+                case "applied":
+                    // 新推上去的笔记在 state.notes 里还没有条目，不能 guard 掉：否则 rev 永远记不成，
+                    // 之后本地删了它就会被当成「本地从来没有过」而拉回来复活
+                    if let n = pushNotes.first(where: { $0.noteId == r.noteId }), let rev = r.rev {
+                        state.notes[r.noteId] = SyncNoteState(rev: rev,
+                                                              sha256: n.deleted ? "" : SyncHash.sha256(n.content),
+                                                              deleted: n.deleted, updatedAt: n.updatedAt)
+                    }
+                    pushed += 1
+                case "conflict":
+                    // 服务端有了更新的版本：下一轮拉下来时本地仍是 dirty，会走冲突副本路径
+                    break
+                default:
+                    break
+                }
+            }
+            for r in resp.pins where r.status == "applied" {
+                if let p = pushPins.first(where: { $0.noteId == r.noteId }) {
+                    state.pins[r.noteId] = SyncPinState(pinned: p.pinned, updatedAt: p.updatedAt)
+                    pushed += 1
+                }
+            }
+            try saveState()
+        }
+
+        var summary = plan.summary
+        if pushed > 0 { summary += "（已推 \(pushed) 项）" }
+        return SyncRunResult(ok: true, summary: summary, error: nil)
+    }
+
+    /// 设置页「测试连接」
+    func testConnection() async -> String {
+        do {
+            let h = try await client.health()
+            return "连接正常 · 服务器上 \(h.noteCount) 篇"
+        } catch let e as SyncError {
+            return e.errorDescription ?? "连接失败"
+        } catch {
+            return error.localizedDescription
+        }
     }
 }
