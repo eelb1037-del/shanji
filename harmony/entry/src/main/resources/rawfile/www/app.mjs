@@ -607,7 +607,9 @@ function syncHttp(method, url, headers, body) {
   return new Promise((resolve, reject) => {
     const requestId = `r${Date.now().toString(36)}${(syncHttpSeq++).toString(36)}`;
     const token = String(headers.Authorization || '').replace(/^Bearer\s+/i, '');
-    const started = native('httpRequest', requestId, method, url, token, body === null || body === undefined ? null : body);
+    // 没有请求体传空串（不传 null：ArkWeb 的 string 参数拿到 JS null 可能被转成 "null"）
+    const payload = body === null || body === undefined ? '' : String(body);
+    const started = native('httpRequest', requestId, method, url, token, payload);
     if (!started.ok) { reject(new SyncError(started.err || '原生请求没有发起', 'native')); return; }
     const timer = setTimeout(() => {
       if (syncHttpPending.delete(requestId)) reject(new SyncError('请求超时', 'timeout'));
@@ -646,7 +648,7 @@ function syncScan() {
     }
   }
   const st = loadSyncState();
-  // .pins.json 没有时间戳：和 macOS 端一样，拿上次确认的时间充当「本地置顶时间」
+  // .pins.json 不记时间。这里给的值只是「本地有没有置顶」的标记，改动时间由计划器一律取 now
   for (const id of state.pins) pins[id] = st.pins[id]?.updatedAt ?? 0;
   return { snapshot: { files, hashes, pins, unsavedDraftIds: unsaved }, state: st };
 }
@@ -660,11 +662,22 @@ function syncWriteLocal(noteId, content, createdAt) {
   let file = existing;
   const created = createdAt ?? Date.now();
   if (!file) {
+    // 先写正文、再登记清单（Vault v1 的顺序）：清单写失败时回滚内存里的记录，正文留给下次扫描接管，
+    // 不会留下「清单里有、文件却没有」的悬空记录
     file = unusedNoteFile(fileNameFor(content, noteId) + '.txt');
+    requireOk(native('writeText', notePath(file), content));
+    const wasDirty = state.vault.dirty;
     registerVaultNote(state.vault, { id: noteId, file, createdAt: created });
-    persistManifest();
+    try {
+      persistManifest();
+    } catch (err) {
+      delete state.vault.records[noteId];
+      state.vault.dirty = wasDirty;
+      throw err;
+    }
+  } else {
+    requireOk(native('writeText', notePath(file), content));
   }
-  requireOk(native('writeText', notePath(file), content));
   // 内存里的列表跟上磁盘，不依赖随后的 refreshNotes
   const note = state.notes.find((n) => n.id === noteId);
   if (note) note.content = content;
@@ -718,12 +731,35 @@ async function syncRunOnce(force = false) {
   try {
     const client = makeClient(syncHttp, { baseUrl: syncBaseUrl(loadSyncConfig().serverURL), token: syncToken(), pageSize: SYNC_PAGE_SIZE });
     const { snapshot, state: st } = syncScan();
-    const pulled = await client.changes(st.cursor);
+    let pulled = await client.changes(st.cursor);
+    // 服务端的最大 seq 比本机见过的还小：它从备份恢复过。从头拉一遍完整状态
+    if (Number.isSafeInteger(pulled.upper) && pulled.upper < st.maxSeqSeen) {
+      pulled = await client.changes(0);
+      // 重拉结果里没有、本地却记着 rev>0 的笔记，服务端已经没有它们了：把 rev 归零，计划器才会当成新笔记重推。
+      // 本地是墓碑的不动（服务端也没有，没什么可删）
+      const seen = new Set(pulled.notes.map((n) => n.noteId));
+      for (const [id, ns] of Object.entries(st.notes)) {
+        if (ns.rev > 0 && !seen.has(id) && !ns.deleted) st.notes[id] = { ...ns, rev: 0 };
+      }
+    }
     const now = Date.now();
     const plan = computePlan({ snapshot, remoteNotes: pulled.notes, remotePins: pulled.pins, state: st, cursor: pulled.cursor, now });
-    // 动任何文件之前先看：正在编辑且有未保存草稿的那篇，本轮不能碰——碰了会让下一次自动保存报「已被外部修改」
-    if (state.current && state.dirty && [...plan.conflictIds, ...plan.writeIds, ...plan.trashIds].includes(state.current.id)) {
-      throw new SyncError('正在编辑的笔记不能被同步覆盖', 'editing');
+    // 正在编辑且有未保存草稿的那篇，本轮跳过：不能动它的文件，更不能先写冲突副本——
+    // 否则写到一半抛错、状态没存，下一轮会再写一份。它的状态保持原样，等草稿保存后再按冲突处理。
+    // 游标也要卡在它的远端变更之前：越过去的话，草稿保存后就再也拉不到那条更新，会被当成「远端没提」直接推
+    if (state.current && state.dirty) {
+      const id = state.current.id;
+      const rn = pulled.notes.find((x) => x.noteId === id);
+      const touched = plan.actions[id] || plan.conflicts[id];
+      delete plan.actions[id];
+      delete plan.conflicts[id];
+      plan.notes[id] = st.notes[id];
+      if (rn && Number.isSafeInteger(rn.seq)) plan.cursor = Math.min(plan.cursor, Math.max(st.cursor, rn.seq - 1));
+      if (touched) plan.summary += '（1 篇正在编辑，稍后处理）';
+      plan.writeIds = plan.writeIds.filter((x) => x !== id);
+      plan.trashIds = plan.trashIds.filter((x) => x !== id);
+      plan.pushIds = plan.pushIds.filter((x) => x !== id);
+      plan.conflictIds = plan.conflictIds.filter((x) => x !== id);
     }
     // 1) 冲突：本地版本另存为新笔记（新 noteId，之后推上去）
     const conflictNew = {};
@@ -742,8 +778,10 @@ async function syncRunOnce(force = false) {
     for (const id of plan.trashIds) syncTrashLocal(id);
     // 4) 置顶（远端赢了的部分）
     if (Object.keys(plan.applyPins).length) syncApplyPins(plan.applyPins);
-    // 状态先落盘再推：推失败了下一轮还会重试
+    // 远端已应用的部分先落盘再推。待推的本地删除 / 置顶此刻还没进状态（计划器不改），
+    // 所以推送失败的话下一轮仍会把它们当成待推项重试
     const st2 = { ...st, notes: plan.notes, pins: plan.pins, cursor: plan.cursor };
+    if (Number.isSafeInteger(pulled.upper)) st2.maxSeqSeen = Math.max(st.maxSeqSeen, pulled.upper);
     saveSyncState(st2);
     // 5) 推
     const pushNotes = [];
@@ -760,24 +798,45 @@ async function syncRunOnce(force = false) {
       if (new TextEncoder().encode(text).length > SYNC_PROTOCOL.maxContentBytes) return;
       pushNotes.push({ noteId: id, baseRev: ns.rev, content: text, createdAt: n.createdAt ?? null, updatedAt: now, deleted: false });
     };
-    for (const id of plan.pushIds) addPush(id, plan.notes[id] || st2.notes[id] || { rev: 0, updatedAt: now, deleted: false });
+    // 本地删除：计划器没把状态改成墓碑（要等 applied），所以这里按「未删除 + 原 rev」构造，删除标记由动作决定
+    for (const id of plan.pushIds) {
+      const ns = plan.notes[id] || st2.notes[id] || { rev: 0, updatedAt: now, deleted: false };
+      if (plan.actions[id]?.type === 'pushDelete') {
+        pushNotes.push({ noteId: id, baseRev: ns.rev, content: '', createdAt: null, updatedAt: now, deleted: true });
+      } else {
+        addPush(id, ns);
+      }
+    }
     for (const newId of Object.values(conflictNew)) addPush(newId, plan.notes[newId]);
     let pushed = 0;
+    const rejected = [];
     if (pushNotes.length || plan.pushPins.length) {
       const resp = await client.push({ deviceId: st2.deviceId, notes: pushNotes.slice(0, SYNC_PROTOCOL.maxBatch), pins: plan.pushPins.slice(0, SYNC_PROTOCOL.maxBatch) });
       for (const r of resp.notes || []) {
-        // 不是 applied（conflict）：服务端有了更新的版本，下一轮拉下来走冲突副本
-        if (r.status !== 'applied' || r.rev === undefined || r.rev === null) continue;
         const sent = pushNotes.find((x) => x.noteId === r.noteId);
         if (!sent) continue;
-        st2.notes[r.noteId] = { rev: r.rev, sha256: sent.deleted ? '' : contentHash(sent.content), deleted: sent.deleted, updatedAt: sent.updatedAt };
-        pushed++;
+        if (r.status === 'applied' && r.rev !== undefined && r.rev !== null) {
+          st2.notes[r.noteId] = { rev: r.rev, sha256: sent.deleted ? '' : contentHash(sent.content), deleted: sent.deleted, updatedAt: sent.updatedAt };
+          // 自己推上去的变更不会出现在自己的拉取里，maxSeqSeen 只能从这里跟上
+          if (Number.isSafeInteger(r.seq)) st2.maxSeqSeen = Math.max(st2.maxSeqSeen, r.seq);
+          pushed++;
+        } else if (r.status === 'conflict' && (r.serverNote === undefined || r.serverNote === null)) {
+          // 服务端根本没有这篇（它从备份恢复过）：rev 归零，下一轮当新笔记重推。
+          // 不归零的话每次都带着 baseRev>0 被拒，这篇永远同步不上去
+          if (st2.notes[r.noteId]) st2.notes[r.noteId] = { ...st2.notes[r.noteId], rev: 0 };
+        }
+        // 其余 conflict：服务端有了更新的版本，下一轮拉下来走冲突副本
+        if (r.status === 'error' && r.message) rejected.push(`${r.noteId}：${r.message}`);
       }
       for (const r of resp.pins || []) {
-        if (r.status !== 'applied') continue;
         const sent = plan.pushPins.find((x) => x.noteId === r.noteId);
-        // 记发出去的值（不是服务端回显的）：两边不一致时由下一轮 changes 纠正
-        if (sent) { st2.pins[r.noteId] = { pinned: sent.pinned, updatedAt: sent.updatedAt }; pushed++; }
+        if (r.status === 'applied') {
+          if (sent) {
+            st2.pins[r.noteId] = { pinned: sent.pinned, updatedAt: sent.updatedAt };
+            if (Number.isSafeInteger(r.seq)) st2.maxSeqSeen = Math.max(st2.maxSeqSeen, r.seq);
+            pushed++;
+          }
+        } else if (r.message) rejected.push(`${r.noteId}：${r.message}`);
       }
       saveSyncState(st2);
     }

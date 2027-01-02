@@ -82,7 +82,7 @@ export const SYNC_PROTOCOL = Object.freeze({ version: 1, maxContentBytes: 512 * 
 
 // ---------- 本地同步状态（<notesDir>/.shanji-sync.json） ----------
 export function initialState(deviceId) {
-  return { schemaVersion: 1, deviceId, cursor: 0, notes: {}, pins: {} };
+  return { schemaVersion: 1, deviceId, cursor: 0, maxSeqSeen: 0, notes: {}, pins: {} };
 }
 
 export function parseState(raw, deviceId) {
@@ -90,7 +90,12 @@ export function parseState(raw, deviceId) {
   let s;
   try { s = JSON.parse(raw); } catch { throw new SyncError(`同步状态文件不是合法 JSON`, 'corrupt-state'); }
   if (!s || typeof s !== 'object' || s.schemaVersion !== 1) throw new SyncError(`同步状态文件版本不支持`, 'corrupt-state');
-  return { schemaVersion: 1, deviceId: s.deviceId || deviceId, cursor: Number(s.cursor) || 0, notes: s.notes || {}, pins: s.pins || {} };
+  // 老状态文件没有 maxSeqSeen：拿 cursor 兜底
+  return {
+    schemaVersion: 1, deviceId: s.deviceId || deviceId, cursor: Number(s.cursor) || 0,
+    maxSeqSeen: Number(s.maxSeqSeen) || Number(s.cursor) || 0,
+    notes: s.notes || {}, pins: s.pins || {},
+  };
 }
 
 export function serializeState(state) {
@@ -165,7 +170,10 @@ export function computePlan({ snapshot, remoteNotes = [], remotePins = [], state
 
     if (!rn) {
       if (!exists && !localDeleted) action = null;
-      else if (localDeleted) { action = { type: 'pushDelete' }; next = { rev: st.rev, sha256: '', deleted: true, updatedAt: now }; }
+      else if (localDeleted) {
+        // 状态先不改成墓碑：等推送 applied 之后执行层再记，推失败了下一轮才会重试
+        action = { type: 'pushDelete' };
+      }
       else if (!localChanged) action = null;
       else action = { type: 'pushLocal' };
     } else if (remoteIsContent) {
@@ -205,18 +213,19 @@ export function computePlan({ snapshot, remoteNotes = [], remotePins = [], state
     const localPinned = localTime !== undefined;
     const rp = remotePinById[noteId];
     const localPinChanged = localPinned !== pst.pinned || (localTime !== undefined && localTime !== pst.updatedAt);
-    const localEffectiveTime = localTime ?? now;
+    // 本地改动的时间一律取 now：.pins.json 不记时间，拿不到「何时点的」。不能用上次确认的时间，
+    // 更不能用 0（新置顶会带着 1970 年的时间戳，永远输给任何带真实时间的远端记录）
+    const changedAt = now;
+    // 待推的置顶不改 pins：applied 之后执行层再记，推失败了下一轮才会重试
     if (rp) {
-      if (localPinChanged && localEffectiveTime >= rp.updatedAt) {
-        pushPins.push({ noteId, pinned: localPinned, updatedAt: localEffectiveTime });
-        pins[noteId] = { pinned: localPinned, updatedAt: localEffectiveTime };
+      if (localPinChanged && changedAt >= rp.updatedAt) {
+        pushPins.push({ noteId, pinned: localPinned, updatedAt: changedAt });
       } else {
         if (localPinned !== rp.pinned) applyPins[noteId] = rp.pinned;
         pins[noteId] = { pinned: rp.pinned, updatedAt: rp.updatedAt };
       }
     } else if (localPinChanged) {
-      pushPins.push({ noteId, pinned: localPinned, updatedAt: localEffectiveTime });
-      pins[noteId] = { pinned: localPinned, updatedAt: localEffectiveTime };
+      pushPins.push({ noteId, pinned: localPinned, updatedAt: changedAt });
     }
   }
 
@@ -264,12 +273,15 @@ export function makeClient(http, { baseUrl, token, pageSize = 0 }) {
     async health() { return request('GET', '/api/v1/health', null); },
     async changes(since) {
       let cursor = since; const notes = []; const pins = [];
+      let upper = null;
       for (let i = 0; i < 1000; i++) {
         const page = await request('GET', `/api/v1/changes?since=${cursor}${limit}`, null);
+        if (Number.isSafeInteger(page.upper)) upper = page.upper;
         notes.push(...page.notes); pins.push(...page.pins); cursor = page.cursor;
         if (!page.hasMore) break;
       }
-      return { cursor, notes, pins };
+      // upper：服务端此刻的最大 seq（老服务端不回时为 null）。调用方拿它和本机见过的最大 seq 比，判断服务端有没有回滚
+      return { cursor, notes, pins, upper };
     },
     async push(body) { return request('POST', '/api/v1/push', JSON.stringify(body)); },
   };

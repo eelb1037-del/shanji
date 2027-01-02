@@ -636,10 +636,15 @@ export class NativeBridge {
 
   // ---------- 同步：HTTP 与 Token ----------
   // 页面侧不能直接联网（CSP 不开放 connect-src）：所有请求从这里走 NetworkKit，结果用 runJavaScript 回传。
-  // 只允许 https://，或（局域网/隧道调试时）10. / 192.168. / 172.16-31. 的 http://。公网明文一律拒绝
+  // 只允许 https://，或（局域网/隧道调试时）私网 IPv4 的 http://。公网明文一律拒绝。
+  // 逐段匹配数字并要求下一字符是 . 或 : / 结尾，否则 http://192.168.evil.com 这种主机名也会被放行
   private syncUrlAllowed(url: string): boolean {
     if (/^https:\/\//i.test(url)) return true;
-    return /^http:\/\/(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(url);
+    const m = /^http:\/\/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?=[/:]|$)/i.exec(url);
+    if (!m) return false;
+    const a = Number(m[1]); const b = Number(m[2]); const c = Number(m[3]);
+    if (a > 255 || b > 255 || c > 255) return false;
+    return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
   }
 
   private syncPrefsName(): string {
@@ -668,7 +673,8 @@ export class NativeBridge {
       } else {
         prefs.deleteSync('server-token');
       }
-      prefs.flush();
+      // flushSync：flush() 返回的 Promise 没人接，写失败会变成未处理的拒绝；同步写失败则直接抛到这里
+      prefs.flushSync();
       const r: SimpleResult = { ok: true };
       return JSON.stringify(r);
     } catch (err) {
@@ -679,7 +685,7 @@ export class NativeBridge {
 
   /**
    * 发一个请求，立刻返回；完成后调用 window.__shanjiHapSyncHttp(requestId, resultJson)。
-   * body 为 null 时不带请求体。只认 GET / POST。
+   * 没有请求体时页面传空串（不传 null：ArkWeb 的 string 参数拿到 JS null 可能被转成 "null"）。只认 GET / POST。
    */
   httpRequest(requestId: string, method: string, url: string, token: string, body: string): string {
     try {
@@ -697,18 +703,20 @@ export class NativeBridge {
         'Authorization': 'Bearer ' + token,
         'Accept': 'application/json'
       };
-      if (body !== null && body !== undefined) {
-        header['Content-Type'] = 'application/json';
-      }
-      const req = http.createHttp();
+      // 真机上万一传进来 "null" / "undefined" 这种字符串，也当成没有请求体
+      const payload = typeof body === 'string' && body.length > 0 && body !== 'null' && body !== 'undefined' ? body : '';
       const options: http.HttpRequestOptions = {
         method: m === 'GET' ? http.RequestMethod.GET : http.RequestMethod.POST,
         header: header,
-        extraData: (body === null || body === undefined) ? undefined : body,
         expectDataType: http.HttpDataType.STRING,
         connectTimeout: 15000,
         readTimeout: 30000
       };
+      if (payload) {
+        header['Content-Type'] = 'application/json';
+        options.extraData = payload;
+      }
+      const req = http.createHttp();
       req.request(url, options).then((resp: http.HttpResponse) => {
         const r: HttpResult = { ok: true, status: Number(resp.responseCode), text: typeof resp.result === 'string' ? resp.result : JSON.stringify(resp.result) };
         this.deliverSyncHttp(requestId, JSON.stringify(r));

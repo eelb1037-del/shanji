@@ -43,10 +43,12 @@ test('本地新建 / 改过，远端没提：推', () => {
 });
 
 test('本地删了，远端没提：推删除；两边都是墓碑则不动', () => {
-  const p = plan(snap({}), [], [], state({ a: ns(3, h('x')) }));
+  const st = state({ a: ns(3, h('x')) });
+  const p = plan(snap({}), [], [], st);
   assert.deepEqual(p.actions.a, { type: 'pushDelete' });
-  assert.equal(p.notes.a.deleted, true);
-  assert.equal(p.notes.a.updatedAt, now);
+  // 状态此刻不能变成墓碑：要等推送 applied 之后执行层再记。提前记的话，推送一失败
+  // 下一轮就以为已经删成功，这次删除永远推不上去
+  assert.deepEqual(p.notes.a, ns(3, h('x')), '推送前状态保持原样（墓碑等 applied 之后才记）');
   const q = plan(snap({}), [], [], state({ a: ns(3, '', true) }));
   assert.equal(q.actions.a, undefined);
 });
@@ -116,24 +118,33 @@ test('远端删除：本地没改 → 进废纸篓；本地本来就没有 → �
   assert.equal(q.notes.a.deleted, true);
 });
 
-test('置顶 LWW：本地新置顶推；远端赢则接受；本地取消用 now 参与（曾用 0 永远输）', () => {
-  const p = plan(snap({ a: 'x' }, { pins: { a: 500 } }));
-  assert.deepEqual(p.pushPins, [{ noteId: 'a', pinned: true, updatedAt: 500 }]);
+test('置顶 LWW：本地改动的时间一律取 now；推送前不改置顶状态', () => {
+  // scan() 给首次置顶的本地时间是 0（.pins.json 不记时间）。以前直接拿它推，新置顶带着 1970 年的时间戳，
+  // 永远输给远端任何带真实时间的取消置顶
+  const p = plan(snap({ a: 'x' }, { pins: { a: 0 } }));
+  assert.deepEqual(p.pushPins, [{ noteId: 'a', pinned: true, updatedAt: now }], '新置顶 → 推，时间用 now');
+  assert.equal(p.pins.a, undefined, '推送前不改置顶状态（等 applied）');
   const q = plan(snap({ a: 'x' }), [], [rpin('a', true, 900)]);
   assert.deepEqual(q.applyPins, { a: true });
   assert.deepEqual(q.pushPins, []);
   const r = plan(snap({ a: 'x' }, { pins: {} }), [], [rpin('a', true, 700)], state({ a: ns(1, h('x')) }, { a: { pinned: true, updatedAt: 500 } }));
   assert.deepEqual(r.pushPins, [{ noteId: 'a', pinned: false, updatedAt: now }], '本地取消置顶 → 推「未置顶」');
+  assert.deepEqual(r.pins.a, { pinned: true, updatedAt: 500 }, '推送前不改置顶状态、也不回写本地');
+  assert.deepEqual(r.applyPins, {});
   const s = plan(snap({ a: 'x' }, { pins: { a: 500 } }), [], [rpin('a', false, 999)], state({ a: ns(1, h('x')) }, { a: { pinned: true, updatedAt: 500 } }));
   assert.deepEqual(s.applyPins, { a: false }, '远端取消且更新 → 接受');
+  const t = plan(snap({ a: 'x' }, { pins: { a: 500 } }), [], [rpin('a', true, 999)], state({ a: ns(1, h('x')) }, { a: { pinned: true, updatedAt: 500 } }));
+  assert.deepEqual(t.applyPins, {}); assert.deepEqual(t.pushPins, []); assert.deepEqual(t.pins.a, { pinned: true, updatedAt: 999 }, '两边都置顶 → 只对齐时间');
 });
 
-test('状态文件：往返一致，坏文件报错', () => {
-  const st = { ...initialState('d1'), cursor: 42, notes: { a: ns(1, h('x')) } };
+test('状态文件：往返一致，坏文件报错；老文件没有 maxSeqSeen 时拿 cursor 兜底', () => {
+  const st = { ...initialState('d1'), cursor: 42, maxSeqSeen: 57, notes: { a: ns(1, h('x')) } };
   assert.deepEqual(parseState(serializeState(st), 'd1'), st);
   assert.throws(() => parseState('{bad', 'd1'), SyncError);
   assert.throws(() => parseState(JSON.stringify({ schemaVersion: 2 }), 'd1'), SyncError);
   assert.equal(parseState('', 'd1').deviceId, 'd1');
+  const old = parseState(JSON.stringify({ schemaVersion: 1, deviceId: 'd1', cursor: 42, notes: {}, pins: {} }), 'd1');
+  assert.equal(old.maxSeqSeen, 42, '老状态文件：maxSeqSeen = cursor');
 });
 
 test('客户端：401 / 5xx / 4xx 的分类，changes 翻页', async () => {
@@ -150,9 +161,15 @@ test('客户端：401 / 5xx / 4xx 的分类，changes 翻页', async () => {
   const r = await c.changes(0);
   assert.equal(r.cursor, 9);
   assert.deepEqual(r.notes.map((n) => n.noteId), ['a', 'b'], '两页合并');
+  assert.equal(r.upper, null, '老服务端不回 upper：是 null，不是 undefined');
   assert.ok(calls.every((x) => x.hasAuth === `Bearer ${'a'.repeat(64)}`));
   assert.equal(calls[1].url, 'https://sync.example/api/v1/changes?since=0', 'base 末尾斜杠去掉了');
   await assert.rejects(c.push({ notes: [] }), (e) => e.code === 'server');
+  // 新服务端在响应里带 upper（此刻的最大 seq）：多页时取最后一页的
+  const c3 = makeClient(async (m, u) => ({ status: 200, text: JSON.stringify(u.includes('since=0')
+    ? { ok: true, cursor: 5, hasMore: true, upper: 9, notes: [], pins: [] }
+    : { ok: true, cursor: 9, hasMore: false, upper: 9, notes: [], pins: [] }) }), { baseUrl: 'https://sync.example', token: 't' });
+  assert.equal((await c3.changes(0)).upper, 9, 'changes 回服务端此刻的最大 seq');
   const urls = [];
   const c2 = makeClient(async (m, u) => { urls.push(u); return { status: 200, text: JSON.stringify({ ok: true, cursor: 1, hasMore: false, notes: [], pins: [] }) }; },
     { baseUrl: 'https://sync.example', token: 't', pageSize: 20 });
