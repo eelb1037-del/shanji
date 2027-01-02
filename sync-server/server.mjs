@@ -141,6 +141,8 @@ export function createApp({ store, token, authFailures = new Map(), now = () => 
         const page = store.changesSince(since, limit);
         return sendJson(res, 200, {
           ok: true, cursor: page.cursor, hasMore: page.hasMore, notes: page.notes, pins: page.pins,
+          // 服务端此刻的最大 seq：客户端的游标比它还大 = 服务端从备份恢复过，要从头拉
+          upper: page.upper,
         });
       }
       if (method === 'POST' && pathname === '/api/v1/push') {

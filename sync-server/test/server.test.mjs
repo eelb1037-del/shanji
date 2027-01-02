@@ -168,6 +168,21 @@ test('changes：since 缺省为 0；非法值 400；响应结构和分页字段'
   }
   const from2 = await s.call('GET', '/api/v1/changes?since=2', { headers: AUTH });
   assert.deepEqual(from2.json.notes.map((n) => n.noteId), ['n2']);
+  // upper：服务端此刻的最大 seq，客户端拿它和自己见过的最大 seq 比，判断服务端有没有从备份恢复过。
+  // 不管 since 是多少、这一页有没有满，都是全库的上界，不是本页的
+  assert.equal(all.json.upper, 4);
+  assert.equal(from2.json.upper, 4);
+  const paged = await s.call('GET', '/api/v1/changes?since=0&limit=2', { headers: AUTH });
+  assert.equal(paged.json.hasMore, true);
+  assert.equal(paged.json.cursor, 2);
+  assert.equal(paged.json.upper, 4, '翻页时 upper 仍是全库上界');
+  const empty = await start(); t.after(empty.close);
+  assert.equal((await empty.call('GET', '/api/v1/changes', { headers: AUTH })).json.upper, 0, '空库 upper=0');
+  // 客户端的游标比服务端的最大 seq 还大（服务端从备份恢复过）：不报错、返回空页，
+  // upper 如实回报——客户端靠「upper < 本机见过的最大 seq」发现回滚
+  const beyond = await s.call('GET', '/api/v1/changes?since=999', { headers: AUTH });
+  assert.equal(beyond.status, 200);
+  assert.deepEqual([beyond.json.cursor, beyond.json.hasMore, beyond.json.upper, beyond.json.notes], [999, false, 4, []]);
 });
 
 test('push：新建 / 更新 / 冲突 / error 逐条返回；置顶结果在 pins 里', async (t) => {
