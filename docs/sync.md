@@ -24,6 +24,7 @@
 语义：
 
 - 笔记按 `noteId` 带 `baseRev` 做乐观锁。`baseRev` 等于服务端当前 `rev` 才应用（`rev + 1`）；不等返回 `conflict`。内容完全相同的重推算 `applied`，不涨 `rev`（幂等重试）。
+- 服务端逐版历史：每次更新或删除前，旧版正文自动归档到 SQLite 的 `note_revisions` 表（每篇默认保留最近 50 版）；在服务端可用 `node history.mjs list/log/show/restore` 查看或一键回退（向前发布新 `rev`/`seq`，Mac 和鸿蒙自动同步，已删笔记也可复活，详见 [`sync-server/deploy/README.md`](../sync-server/deploy/README.md)）。
 - 删除是墓碑（`deleted` + `deletedAt`），不物理删除；用正确的 `baseRev` 推正文可以恢复。
 - 置顶按 `noteId` 各自 LWW：`updatedAt` 新的赢；同一毫秒「置顶」优先于「取消置顶」。
 - 只同步 `noteId + content`，**不传扩展名**。Mac 只加载 `.md`、HAP 只加载 `.txt` 是各自的本地选择，同步不关心。

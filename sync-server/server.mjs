@@ -198,8 +198,10 @@ export async function main() {
   const token = process.env.SHANJI_SYNC_TOKEN;
   const host = process.env.SHANJI_SYNC_HOST || '127.0.0.1';
   const port = Number(process.env.SHANJI_SYNC_PORT || 8446);
+  const rawMaxRev = process.env.SHANJI_SYNC_MAX_REVISIONS;
+  const storeOptions = rawMaxRev !== undefined && rawMaxRev !== '' ? { maxRevisions: Number(rawMaxRev) } : {};
   fs.mkdirSync(path.dirname(dbFile), { recursive: true });
-  const store = Store.open(dbFile);
+  const store = Store.open(dbFile, storeOptions);
   const server = createServer({
     store, token, host, port, log: (m) => console.error(`[sync] ${m}`),
   });

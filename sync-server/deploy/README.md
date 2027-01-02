@@ -14,9 +14,9 @@ Mac / 鸿蒙 ──https──▶ Caddy :8446（ACME 短期 IP 证书）──�
 
 | 路径 | 内容 |
 | --- | --- |
-| `~/services/shanji-sync/server.mjs` `store.mjs` | 服务端代码（由 `deploy.sh` rsync 上来，不要手改） |
+| `~/services/shanji-sync/server.mjs` `store.mjs` `history.mjs` | 服务端代码与历史回退 CLI（由 `deploy.sh` rsync 上来，不要手改） |
 | `~/services/shanji-sync/node/` | 官方 Node v24 预编译包（`deploy.sh` 安装，sha256 已核对） |
-| `~/services/shanji-sync/data/shanji-sync.db` | SQLite 数据库（WAL）。**这是唯一的数据** |
+| `~/services/shanji-sync/data/shanji-sync.db` | SQLite 数据库（WAL），含 `notes` / `pins` / `note_revisions`（每篇默认保留最近 50 个历史版本）。**这是唯一的数据** |
 | `~/services/shanji-sync/env` | `SHANJI_SYNC_TOKEN`（64 位十六进制，`openssl rand -hex 32`）和端口。权限 600，**不进仓库、不进备份** |
 | `~/.config/systemd/user/shanji-sync.service` | 用户服务，已 `enable-linger`（没登录也跑、开机自启） |
 
@@ -39,6 +39,31 @@ journalctl --user -u shanji-sync -n 50
 ```
 
 **注意 ufw 对 22 端口限流**（30 秒内超过 6 次连接就临时封来源 IP）。`deploy.sh` 为此只连两次；手动操作时尽量合并成一条 `ssh`，被拒了等一分钟再试，不要反复重试。
+
+## 逐版历史与一键回退（无需停服务）
+
+每次笔记更新或删除前，服务端会自动把旧正文归档到 `note_revisions` 表（每篇默认保留最近 **50** 版，可通过 `SHANJI_SYNC_MAX_REVISIONS` 调整，`0` 表示不裁剪）。在 `aliyun-sh` 的 `~/services/shanji-sync` 目录下可直接查看和回退：
+
+```bash
+cd ~/services/shanji-sync
+
+# 1. 列出所有笔记（含已删除墓碑）、当前 rev 与历史版数
+./node/bin/node history.mjs list
+
+# 2. 查看某篇笔记的全部版本
+./node/bin/node history.mjs log <noteId>
+
+# 3. 预览指定历史版本的完整正文（只读）
+./node/bin/node history.mjs show <noteId> <rev>
+
+# 4. 一键回退到指定历史版本（支持先加 --dry-run 预演）
+./node/bin/node history.mjs restore <noteId> <rev>
+```
+
+回退采用**向前发布新版本**（先归档当前版，再以 `rev + 1` 和新 `seq` 写入）：
+- **已删除的笔记**可以直接复活；
+- **回退本身也可撤销**（回退前的当前版会先存入 `note_revisions`）；
+- **Mac 和鸿蒙无需任何操作**，下一轮同步（30 秒内或切回前台）会自动拉取回退后的正文。
 
 ## 公网入口（Caddy）
 

@@ -310,8 +310,110 @@ test('exportAll 给出完整数据，重新打开数据库后数据都在', () =
   assert.equal(dump.protocolVersion, 1);
   assert.equal(dump.notes.length, 1);
   assert.equal(dump.pins.length, 1);
+  assert.equal(dump.revisions.length, 0);
   assert.equal(dump.seq, 2);
   const reopened = Store.open(file);
   assert.equal(reopened.getNote('a').content, '内容');
   assert.deepEqual(reopened.health(), { ok: true, protocolVersion: 1, cursor: 2, noteCount: 1 });
+});
+
+test('历史归档：更新和删除前自动把旧版写入 note_revisions；新建、幂等重试、冲突不产生脏记录', () => {
+  let clock = 1000;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shanji-rev-'));
+  const store = Store.open(path.join(dir, 'test.db'), { now: () => ++clock });
+  store.applyNote(note('a', 'v1', { updatedAt: 100 }));
+  assert.deepEqual(store.listRevisions('a'), [], '新建时不重复归档');
+
+  // 幂等重试与冲突均不归档
+  store.applyNote(note('a', 'v1', { baseRev: 0, updatedAt: 100 }));
+  store.applyNote(note('a', '冲突内容', { baseRev: 0, updatedAt: 105 }));
+  assert.deepEqual(store.listRevisions('a'), []);
+
+  // 更新 v1 -> v2 -> v3，再删除
+  store.applyNote(note('a', 'v2', { baseRev: 1, updatedAt: 200 }));
+  store.applyNote(note('a', 'v3', { baseRev: 2, updatedAt: 300 }));
+  store.applyNote(note('a', '', { baseRev: 3, deleted: true, updatedAt: 400 }));
+
+  const revs = store.listRevisions('a');
+  assert.deepEqual(revs.map((r) => [r.rev, r.content, r.deleted]), [
+    [3, 'v3', false],
+    [2, 'v2', false],
+    [1, 'v1', false],
+  ]);
+  assert.equal(store.getRevision('a', 4).current, true);
+  assert.equal(store.getRevision('a', 4).deleted, true);
+  assert.equal(store.getRevision('a', 2).current, false);
+  assert.equal(store.getRevision('a', 2).content, 'v2');
+  assert.equal(store.getRevision('a', 99), null);
+});
+
+test('回退 restoreRevision：向前发布新 rev/seq，同步流可见，已删笔记可复活，回退本身也可再撤销', () => {
+  let clock = 5000;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shanji-restore-'));
+  const store = Store.open(path.join(dir, 'test.db'), { now: () => (clock += 10) });
+
+  store.applyNote(note('a', '最初好内容', { createdAt: 100, updatedAt: 101 }));
+  store.applyNote(note('a', '误改内容', { baseRev: 1, updatedAt: 201 }));
+  store.applyNote(note('a', '', { baseRev: 2, deleted: true, updatedAt: 301 }));
+  const seqBeforeRestore = store.health().cursor;
+  assert.equal(store.health().noteCount, 0);
+
+  // 从已删除（rev 3）回退到 rev 1
+  const res = store.restoreRevision('a', 1);
+  assert.equal(res.changed, true);
+  assert.equal(res.fromRev, 3);
+  assert.equal(res.targetRev, 1);
+  assert.equal(res.note.rev, 4, 'rev 向前递增，不倒退');
+  assert.equal(res.note.seq, seqBeforeRestore + 1, 'seq 向前递增');
+  assert.equal(res.note.deleted, false, '已删笔记已复活');
+  assert.equal(res.note.content, '最初好内容');
+  assert.equal(res.note.createdAt, 100, '保留原创建时间');
+  assert.equal(store.health().noteCount, 1);
+
+  // 客户端拿旧游标拉 changes 就能收到回退后的版本
+  const pulled = drain(store, seqBeforeRestore);
+  assert.deepEqual(pulled.notes.map((n) => [n.noteId, n.rev, n.deleted, n.content]), [['a', 4, false, '最初好内容']]);
+
+  // 重复回退到相同内容是无操作（不涨 rev/seq）
+  const noop = store.restoreRevision('a', 1);
+  assert.equal(noop.changed, false);
+  assert.equal(store.getNote('a').rev, 4);
+
+  // 回退前的墓碑（rev 3）也被归档了，所以连回退本身都可以再撤销
+  const undo = store.restoreRevision('a', 3);
+  assert.equal(undo.changed, true);
+  assert.equal(undo.note.rev, 5);
+  assert.equal(undo.note.deleted, true);
+
+  // 不存在的 noteId / rev 报 404
+  assert.throws(() => store.restoreRevision('missing', 1), (e) => e instanceof SyncError && e.status === 404);
+  assert.throws(() => store.restoreRevision('a', 99), (e) => e instanceof SyncError && e.status === 404);
+});
+
+test('历史裁剪：按 maxRevisions 仅保留每篇最新的 N 版，且不同笔记互不影响；事务回滚一并撤销归档', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shanji-prune-'));
+  const store = Store.open(path.join(dir, 'test.db'), { maxRevisions: 3 });
+
+  store.applyNote(note('a', 'v1'));
+  for (let r = 2; r <= 6; r++) store.applyNote(note('a', `v${r}`, { baseRev: r - 1 }));
+  store.applyNote(note('b', 'b1'));
+  store.applyNote(note('b', 'b2', { baseRev: 1 }));
+
+  // a 一共归档了 v1..v5，按上限 3 只留最新的 v5, v4, v3
+  assert.deepEqual(store.listRevisions('a').map((r) => r.rev), [5, 4, 3]);
+  assert.deepEqual(store.listRevisions('b').map((r) => r.rev), [1]);
+
+  // 事务中途失败：归档和更新一起回滚
+  assert.throws(() => store.transaction(() => {
+    store.applyNote(note('b', 'b3-abort', { baseRev: 2 }));
+    throw new Error('boom');
+  }), /boom/);
+  assert.equal(store.getNote('b').rev, 2);
+  assert.deepEqual(store.listRevisions('b').map((r) => r.rev), [1]);
+
+  // maxRevisions=0 不裁剪
+  const unlimited = Store.open(path.join(dir, 'unlimited.db'), { maxRevisions: 0 });
+  unlimited.applyNote(note('u', 'v1'));
+  for (let r = 2; r <= 8; r++) unlimited.applyNote(note('u', `v${r}`, { baseRev: r - 1 }));
+  assert.equal(unlimited.listRevisions('u').length, 7);
 });

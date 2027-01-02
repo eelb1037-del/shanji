@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 export const PROTOCOL_VERSION = 1;
 export const MAX_CONTENT_BYTES = 512 * 1024;   // 单篇正文上限
 export const MAX_PAGE = 500;                   // /changes 单页最多返回的 seq 数
+export const DEFAULT_MAX_REVISIONS = 50;       // 每篇笔记在 note_revisions 保留的历史版数（0 = 不限）
 
 // 与两端 Vault v1 的 isValidNoteId 保持同一条规则
 export function isValidNoteId(value) {
@@ -26,10 +27,16 @@ export class SyncError extends Error {
 }
 
 export class Store {
-  constructor(db) {
+  constructor(db, { maxRevisions = DEFAULT_MAX_REVISIONS, now = () => Date.now() } = {}) {
+    if (!Number.isSafeInteger(maxRevisions) || maxRevisions < 0) {
+      throw new Error('maxRevisions 必须是非负整数');
+    }
     this.db = db;
+    this.maxRevisions = maxRevisions;
+    this.now = now;
     db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
       CREATE TABLE IF NOT EXISTS notes (
@@ -43,6 +50,18 @@ export class Store {
         deleted_at  INTEGER
       );
       CREATE INDEX IF NOT EXISTS idx_notes_seq ON notes(seq);
+      CREATE TABLE IF NOT EXISTS note_revisions (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        note_id     TEXT NOT NULL,
+        rev         INTEGER NOT NULL,
+        content     TEXT NOT NULL,
+        created_at  INTEGER,
+        updated_at  INTEGER NOT NULL,
+        deleted     INTEGER NOT NULL DEFAULT 0,
+        deleted_at  INTEGER,
+        archived_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_revisions_note_rev ON note_revisions(note_id, rev DESC, id DESC);
       CREATE TABLE IF NOT EXISTS pins (
         note_id     TEXT PRIMARY KEY,
         pinned      INTEGER NOT NULL,
@@ -58,8 +77,12 @@ export class Store {
     `);
   }
 
-  static open(file) {
-    return new Store(new DatabaseSync(file));
+  static open(file, options) {
+    return new Store(new DatabaseSync(file), options);
+  }
+
+  close() {
+    this.db.close();
   }
 
   // 在 BEGIN IMMEDIATE 事务里跑：并发请求串行化，seq 不会分配重复
@@ -185,13 +208,28 @@ export class Store {
       .run(noteId, seq, content, createdAt, updatedAt, deleted ? 1 : 0, deleted ? updatedAt : null);
   }
 
+  #archiveCurrent(noteId) {
+    const cur = this.db.prepare('SELECT * FROM notes WHERE note_id = ?').get(noteId);
+    if (!cur) return;
+    this.db.prepare(
+      'INSERT INTO note_revisions(note_id, rev, content, created_at, updated_at, deleted, deleted_at, archived_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(cur.note_id, cur.rev, cur.content, cur.created_at, cur.updated_at, cur.deleted, cur.deleted_at, this.now());
+    if (this.maxRevisions > 0) {
+      this.db.prepare(
+        'DELETE FROM note_revisions WHERE note_id = ? AND id NOT IN (SELECT id FROM note_revisions WHERE note_id = ? ORDER BY id DESC LIMIT ?)',
+      ).run(noteId, noteId, this.maxRevisions);
+    }
+  }
+
   #tombstone(noteId, updatedAt) {
+    this.#archiveCurrent(noteId);
     const seq = this.nextSeq();
     this.db.prepare('UPDATE notes SET rev = rev + 1, seq = ?, content = ?, updated_at = ?, deleted = 1, deleted_at = ? WHERE note_id = ?')
       .run(seq, '', updatedAt, updatedAt, noteId);
   }
 
   #update(noteId, content, createdAt, updatedAt) {
+    this.#archiveCurrent(noteId);
     const seq = this.nextSeq();
     // createdAt：客户端传了值就以客户端为准；传 null 就保留服务端已有的。
     // deleted/deleted_at 必须一起清掉：带着正确 baseRev 来更新一篇已删的笔记就是「恢复」，
@@ -221,6 +259,105 @@ export class Store {
     return { status: 'applied', noteId, pinned: raw.pinned, updatedAt: raw.updatedAt, seq };
   }
 
+  // 列出全部笔记（含墓碑）及各自的历史版本数，供 history CLI 查看
+  listNotes({ includeDeleted = true } = {}) {
+    const where = includeDeleted ? '' : 'WHERE n.deleted = 0';
+    const rows = this.db.prepare(
+      `SELECT n.note_id, n.rev, n.seq, n.content, n.created_at, n.updated_at, n.deleted, n.deleted_at,
+              (SELECT COUNT(*) FROM note_revisions r WHERE r.note_id = n.note_id) AS revision_count
+       FROM notes n ${where}
+       ORDER BY n.updated_at DESC, n.seq DESC`,
+    ).all();
+    return rows.map((r) => ({
+      noteId: r.note_id,
+      rev: r.rev,
+      seq: r.seq,
+      content: r.deleted ? '' : r.content,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      deleted: !!r.deleted,
+      deletedAt: r.deleted_at,
+      revisionCount: r.revision_count,
+    }));
+  }
+
+  // 列出某篇笔记在 note_revisions 中的历史快照（按归档倒序）
+  listRevisions(noteId, { limit = 50 } = {}) {
+    if (!isValidNoteId(noteId)) throw new SyncError(400, 'noteId 无效');
+    const max = Math.min(Math.max(Number(limit) || 50, 1), 1000);
+    const rows = this.db.prepare(
+      'SELECT * FROM note_revisions WHERE note_id = ? ORDER BY id DESC LIMIT ?',
+    ).all(noteId, max);
+    return rows.map((r) => ({
+      id: r.id,
+      noteId: r.note_id,
+      rev: r.rev,
+      content: r.deleted ? '' : r.content,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      deleted: !!r.deleted,
+      deletedAt: r.deleted_at,
+      archivedAt: r.archived_at,
+    }));
+  }
+
+  // 查某个特定版本（可查当前版，也可查历史归档版）
+  getRevision(noteId, rev) {
+    if (!isValidNoteId(noteId)) throw new SyncError(400, 'noteId 无效');
+    if (!Number.isSafeInteger(rev) || rev < 1) throw new SyncError(400, 'rev 必须是正整数');
+    const cur = this.getNote(noteId);
+    if (cur && cur.rev === rev) {
+      return { ...cur, current: true, archivedAt: null };
+    }
+    const r = this.db.prepare(
+      'SELECT * FROM note_revisions WHERE note_id = ? AND rev = ? ORDER BY id DESC LIMIT 1',
+    ).get(noteId, rev);
+    if (!r) return null;
+    return {
+      id: r.id,
+      noteId: r.note_id,
+      rev: r.rev,
+      content: r.deleted ? '' : r.content,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      deleted: !!r.deleted,
+      deletedAt: r.deleted_at,
+      archivedAt: r.archived_at,
+      current: false,
+    };
+  }
+
+  // 将某篇笔记回退到指定历史版本：
+  // 绝不倒退 rev/seq，而是先归档当前版，再以 rev + 1、新 seq 向前发布，
+  // 这样 Mac / 鸿蒙客户端无需改协议，下一轮拉 changes 就会平滑采纳回退结果，且回退本身也可撤销
+  restoreRevision(noteId, targetRev, { now = this.now() } = {}) {
+    if (!isValidNoteId(noteId)) throw new SyncError(400, 'noteId 无效');
+    if (!Number.isSafeInteger(targetRev) || targetRev < 1) throw new SyncError(400, 'rev 必须是正整数');
+    if (!Number.isSafeInteger(now) || now < 0) throw new SyncError(400, 'now 必须是非负整数毫秒');
+    return this.transaction(() => {
+      const current = this.getNote(noteId);
+      if (!current) throw new SyncError(404, `笔记不存在：${noteId}`);
+      if (current.rev === targetRev) {
+        return { changed: false, note: current, fromRev: current.rev, targetRev };
+      }
+      const r = this.db.prepare(
+        'SELECT * FROM note_revisions WHERE note_id = ? AND rev = ? ORDER BY id DESC LIMIT 1',
+      ).get(noteId, targetRev);
+      if (!r) throw new SyncError(404, `找不到 ${noteId} 的 rev ${targetRev} 历史版本`);
+      const targetDeleted = !!r.deleted;
+      const targetContent = targetDeleted ? '' : r.content;
+      if (current.deleted === targetDeleted && (targetDeleted || current.content === targetContent)) {
+        return { changed: false, note: current, fromRev: current.rev, targetRev };
+      }
+      if (targetDeleted) {
+        this.#tombstone(noteId, now);
+      } else {
+        this.#update(noteId, targetContent, r.created_at, now);
+      }
+      return { changed: true, note: this.getNote(noteId), fromRev: current.rev, targetRev };
+    });
+  }
+
   // 把一份导出的 Vault 目录导入成初始数据（首次上线时用，见 deploy/README）
   importInitial(notes) {
     return this.transaction(() => notes.map((n) => this.applyNote({ ...n, baseRev: 0 })));
@@ -233,6 +370,7 @@ export class Store {
       seq: this.db.prepare("SELECT value FROM meta WHERE key = 'seq'").get().value,
       notes: this.db.prepare('SELECT * FROM notes ORDER BY seq').all(),
       pins: this.db.prepare('SELECT * FROM pins ORDER BY seq').all(),
+      revisions: this.db.prepare('SELECT * FROM note_revisions ORDER BY id').all(),
     };
   }
 }
