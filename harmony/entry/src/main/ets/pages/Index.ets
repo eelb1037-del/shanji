@@ -55,6 +55,9 @@ struct Index {
               'openExternal',
               'takeStartupPath',
               'pick',
+              'getSyncToken',
+              'setSyncToken',
+              'httpRequest',
             ],
             controller: this.controller,
           })

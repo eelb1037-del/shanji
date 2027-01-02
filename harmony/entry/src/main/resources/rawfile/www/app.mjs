@@ -5,6 +5,10 @@ import {
   MANIFEST_FILE, PINS_FILE, resolveVault, serializeManifest, markManifestSaved,
   allocateNoteId, registerVaultNote, unregisterVaultNote, migrateLegacyPins, serializePins,
 } from './vault.mjs';
+import {
+  SYNC_PROTOCOL, initialState, parseState, serializeState, computePlan, makeClient,
+  contentHash, fileNameFor, conflictContent, SyncError,
+} from './sync.mjs';
 
 const N = window.shanjiNative;
 const $ = (id) => document.getElementById(id);
@@ -45,8 +49,8 @@ function setStatus(text, error = false) {
   $('save-status').textContent = text;
   $('save-status').classList.toggle('error', !!error);
 }
-function nowTime() {
-  const d = new Date();
+function nowTime(ms) {
+  const d = ms ? new Date(ms) : new Date();
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 function formatDate(ms) {
@@ -297,6 +301,7 @@ async function saveCurrent() {
     if (note) { note.content = content; note.mtimeMs = Date.now(); note.size = content.length; }
     setStatus(`已保存 ${nowTime()}`);
     renderList();
+    syncSchedule();
   } catch (err) {
     let message = err.message || String(err);
     // 清单失败时尽力回滚刚写的正文；回滚也失败则如实告知，绝不显示保存成功。
@@ -351,6 +356,7 @@ async function newNote() {
   state.notes.push({ id, file, createdAt, path, name: file, mtimeMs: createdAt, size: 0, content: '' });
   await openNote(id);
   editor.focus();
+  syncSchedule();
 }
 async function deleteCurrent() {
   if (!state.current) return;
@@ -382,6 +388,7 @@ async function deleteCurrent() {
   state.dirty = false;
   state.config.lastSelectedNoteId = null;
   saveConfig();
+  if (!failures.length) syncSchedule();
   editor.value = '';
   $('current-title').textContent = '选择一篇笔记';
   $('current-title').title = '';
@@ -397,6 +404,7 @@ function togglePin() {
   try {
     persistPins(nextPins);
     renderList();
+    syncSchedule();
   } catch (err) {
     setStatus(`置顶保存失败：${err.message || err}`, true);
   }
@@ -453,6 +461,7 @@ async function importNoteFromPath(sourcePath) {
   }
   state.notes.push({ id, file, createdAt: null, path, name: file, mtimeMs: Date.now(), size: content.length, content });
   await openNote(id);
+  syncSchedule();
 }
 window.__shanjiHapPickResult = (id, raw) => {
   const cb = pickCallbacks.get(id);
@@ -487,8 +496,12 @@ function bindEvents() {
     else if (cmd === 'code') wrapSelection('`');
     else if (cmd === 'task') toggleTask();
   }));
-  $('toggle-settings').addEventListener('click', () => { $('settings').hidden = !$('settings').hidden; });
+  $('toggle-settings').addEventListener('click', () => toggleSettings());
   $('close-settings').addEventListener('click', () => { $('settings').hidden = true; });
+  $('sync-status').addEventListener('click', () => toggleSettings(true));
+  $('sync-test').addEventListener('click', () => syncTestConnection());
+  $('sync-now').addEventListener('click', syncManualRun);
+  $('sync-save').addEventListener('click', syncSaveSettings);
   $('theme-select').addEventListener('change', (e) => { state.config.theme = e.target.value; applyConfig(); saveConfig(); });
   $('font-size').addEventListener('input', (e) => { state.config.fontSize = Number(e.target.value); applyConfig(); saveConfig(); });
   $('line-height').addEventListener('input', (e) => { state.config.lineHeight = Number(e.target.value); applyConfig(); saveConfig(); });
@@ -526,11 +539,367 @@ async function init() {
     else if (state.notes.length) await openNote(sortNotes(state.notes, state.pins)[0].id);
     else await newNote();
     setStatus(`闪记 ${state.env.appVersion || ''} · 本地存储`);
+    renderSyncStatus();
+    syncStartPolling();
+    await syncRunOnce(true);
   } catch (err) {
     $('fatal').hidden = false;
     $('fatal').textContent = `闪记初始化失败：${err.message || err}`;
     console.error(err);
   }
+}
+
+// ---------- 服务器同步（鸿蒙端） ----------
+// 计划逻辑全在 sync.mjs（纯函数，有测试，和 macOS 端 SyncEngine.swift 是同一张状态矩阵）。这里只做 I/O：
+// 读盘算哈希、把远端正文落成 .txt、推。页面不能直接联网（CSP），HTTP 走原生桥的 httpRequest → 回调
+// window.__shanjiHapSyncHttp。
+// Token 在原生 preferences 里；开关和服务器地址在 localStorage；同步状态在 <notesDir>/.shanji-sync.json。
+const SYNC_STATE_FILE = '.shanji-sync.json';
+const SYNC_CONFIG_KEY = 'shanji-hap-sync-config-v1';
+const TOKEN_RE = /^[0-9a-f]{64}$/;
+const SYNC_BACKOFF_MS = [5000, 15000, 60000, 300000];   // 连续失败后的退避，和 macOS 端一致
+const SYNC_PAGE_SIZE = 20;                              // /changes 每页条数：响应要整页经原生桥回传，页小一点保险
+const sync = { running: false, timer: null, poll: null, summary: '', error: '', syncedAt: 0, failures: 0, lastAt: 0 };
+
+function loadSyncConfig() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SYNC_CONFIG_KEY) || '{}');
+    return { enabled: !!raw && raw.enabled === true, serverURL: raw && typeof raw.serverURL === 'string' ? raw.serverURL : '' };
+  } catch { return { enabled: false, serverURL: '' }; }
+}
+function saveSyncConfig(cfg) {
+  try { localStorage.setItem(SYNC_CONFIG_KEY, JSON.stringify({ enabled: !!cfg.enabled, serverURL: cfg.serverURL || '' })); } catch {}
+}
+/** 允许不写协议（默认 https）。返回去掉末尾斜杠的地址；不合法返回 null */
+function syncBaseUrl(raw) {
+  const typed = String(raw || '').trim();
+  if (!typed) return null;
+  const fixed = (typed.includes('://') ? typed : `https://${typed}`).replace(/\/+$/, '');
+  try {
+    const u = new URL(fixed);
+    return (u.protocol === 'https:' || u.protocol === 'http:') && u.host ? fixed : null;
+  } catch { return null; }
+}
+/** 已保存的 Token（小写）。没有或不合法返回 null */
+function syncToken() {
+  const r = native('getSyncToken');
+  const t = r && r.ok ? String(r.token || '').trim().toLowerCase() : '';
+  return TOKEN_RE.test(t) ? t : null;
+}
+function syncEnabled() {
+  // 保存路径上也会调用；原生接口出问题时当作「没开启」，不能让保存失败
+  try {
+    const cfg = loadSyncConfig();
+    return !!(cfg.enabled && syncBaseUrl(cfg.serverURL) && syncToken());
+  } catch { return false; }
+}
+
+// 页面侧的 http 适配：把 sync.mjs 的请求转给原生桥，用 requestId 对上回调（原生回传的是双重编码的 JSON 串）
+const syncHttpPending = new Map();
+let syncHttpSeq = 0;
+window.__shanjiHapSyncHttp = (requestId, raw) => {
+  const p = syncHttpPending.get(requestId);
+  if (!p) return;
+  syncHttpPending.delete(requestId);
+  p(parse(raw, null));
+};
+function syncHttp(method, url, headers, body) {
+  return new Promise((resolve, reject) => {
+    const requestId = `r${Date.now().toString(36)}${(syncHttpSeq++).toString(36)}`;
+    const token = String(headers.Authorization || '').replace(/^Bearer\s+/i, '');
+    const started = native('httpRequest', requestId, method, url, token, body === null || body === undefined ? null : body);
+    if (!started.ok) { reject(new SyncError(started.err || '原生请求没有发起', 'native')); return; }
+    const timer = setTimeout(() => {
+      if (syncHttpPending.delete(requestId)) reject(new SyncError('请求超时', 'timeout'));
+    }, 60000);
+    syncHttpPending.set(requestId, (r) => {
+      clearTimeout(timer);
+      if (!r || r.ok !== true) reject(new SyncError((r && r.err) || '网络请求失败', 'network'));
+      else resolve({ status: r.status, text: r.text });
+    });
+  });
+}
+
+function syncStatePath() { return notePath(SYNC_STATE_FILE); }
+function loadSyncState() {
+  const raw = readOptionalText(syncStatePath());
+  const deviceIdKey = 'shanji-hap-sync-device-id';
+  let deviceId = localStorage.getItem(deviceIdKey);
+  if (!deviceId) {
+    deviceId = `hap-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    try { localStorage.setItem(deviceIdKey, deviceId); } catch {}
+  }
+  return parseState(raw, deviceId);
+}
+function saveSyncState(st) { requireOk(native('writeText', syncStatePath(), serializeState(st))); }
+
+/** 扫描本地：每篇正文算哈希。正在编辑且有未保存改动的以磁盘内容算（不是编辑框里的草稿），并记进 unsavedDraftIds */
+function syncScan() {
+  const files = {}; const hashes = {}; const pins = {}; const unsaved = new Set();
+  for (const n of state.notes) {
+    files[n.id] = n.file;
+    if (n.id === state.current?.id && state.dirty) {
+      unsaved.add(n.id);
+      hashes[n.id] = contentHash(requireOk(native('readText', n.path)).content || '');
+    } else {
+      hashes[n.id] = contentHash(n.content || '');
+    }
+  }
+  const st = loadSyncState();
+  // .pins.json 没有时间戳：和 macOS 端一样，拿上次确认的时间充当「本地置顶时间」
+  for (const id of state.pins) pins[id] = st.pins[id]?.updatedAt ?? 0;
+  return { snapshot: { files, hashes, pins, unsavedDraftIds: unsaved }, state: st };
+}
+
+/** 把远端正文落成一篇 .txt（已存在就覆盖），登记清单。正在编辑且有未保存草稿的不碰 */
+function syncWriteLocal(noteId, content, createdAt) {
+  const existing = state.vault.records[noteId]?.file || null;
+  if (existing && noteId === state.current?.id && state.dirty) {
+    throw new SyncError('正在编辑的笔记不能被同步覆盖', 'editing');
+  }
+  let file = existing;
+  const created = createdAt ?? Date.now();
+  if (!file) {
+    file = unusedNoteFile(fileNameFor(content, noteId) + '.txt');
+    registerVaultNote(state.vault, { id: noteId, file, createdAt: created });
+    persistManifest();
+  }
+  requireOk(native('writeText', notePath(file), content));
+  // 内存里的列表跟上磁盘，不依赖随后的 refreshNotes
+  const note = state.notes.find((n) => n.id === noteId);
+  if (note) note.content = content;
+  else state.notes.push({ id: noteId, file, createdAt: created, path: notePath(file), name: file, mtimeMs: Date.now(), size: content.length, content });
+  if (noteId === state.current?.id) {
+    // 同一个事件循环里把编辑器切到新正文（上面已确认没有未保存草稿），之后打的字都基于它
+    state.current.savedContent = content;
+    state.content = content;
+    editor.value = content;
+    $('current-title').textContent = noteTitle(state.current.path, content);
+    wordCount();
+    if (state.preview) renderPreview();
+  }
+  return file;
+}
+function syncTrashLocal(noteId) {
+  const rec = state.vault.records[noteId];
+  if (!rec) return;
+  if (noteId === state.current?.id && state.dirty) throw new SyncError('正在编辑的笔记不能被同步删除', 'editing');
+  requireOk(native('deleteFile', notePath(rec.file)));
+  unregisterVaultNote(state.vault, noteId);
+  if (state.vault.formatVersion === 1) persistManifest();
+  state.notes = state.notes.filter((n) => n.id !== noteId);
+  if (noteId === state.current?.id) {
+    // 和手动删除一样清掉编辑器；之后由 syncRunOnce 切到列表第一篇
+    state.current = null;
+    state.content = '';
+    state.config.lastSelectedNoteId = null;
+    saveConfig();
+    editor.value = '';
+    $('current-title').textContent = '选择一篇笔记';
+    $('current-title').title = '';
+  }
+}
+function syncApplyPins(apply) {
+  const next = new Set(state.pins);
+  for (const [id, on] of Object.entries(apply)) { if (on) next.add(id); else next.delete(id); }
+  persistPins(next);
+}
+
+/** 跑一轮。失败不抛，记在 sync.error。force 跳过失败退避（手动 / 切回前台） */
+async function syncRunOnce(force = false) {
+  if (sync.running || !syncEnabled()) return;
+  if (!force && sync.failures > 0) {
+    const backoff = SYNC_BACKOFF_MS[Math.min(sync.failures, SYNC_BACKOFF_MS.length) - 1];
+    if (Date.now() - sync.lastAt < backoff) return;
+  }
+  sync.running = true;
+  sync.lastAt = Date.now();
+  renderSyncStatus();
+  try {
+    const client = makeClient(syncHttp, { baseUrl: syncBaseUrl(loadSyncConfig().serverURL), token: syncToken(), pageSize: SYNC_PAGE_SIZE });
+    const { snapshot, state: st } = syncScan();
+    const pulled = await client.changes(st.cursor);
+    const now = Date.now();
+    const plan = computePlan({ snapshot, remoteNotes: pulled.notes, remotePins: pulled.pins, state: st, cursor: pulled.cursor, now });
+    // 动任何文件之前先看：正在编辑且有未保存草稿的那篇，本轮不能碰——碰了会让下一次自动保存报「已被外部修改」
+    if (state.current && state.dirty && [...plan.conflictIds, ...plan.writeIds, ...plan.trashIds].includes(state.current.id)) {
+      throw new SyncError('正在编辑的笔记不能被同步覆盖', 'editing');
+    }
+    // 1) 冲突：本地版本另存为新笔记（新 noteId，之后推上去）
+    const conflictNew = {};
+    for (const id of plan.conflictIds) {
+      const n = state.notes.find((x) => x.id === id);
+      if (!n) continue;
+      const copy = conflictContent(requireOk(native('readText', n.path)).content || '');
+      const newId = allocateNoteId(state.vault);
+      syncWriteLocal(newId, copy, null);
+      conflictNew[id] = newId;
+      plan.notes[newId] = { rev: 0, sha256: contentHash(copy), deleted: false, updatedAt: now };
+    }
+    // 2) 远端正文
+    for (const id of plan.writeIds) { const a = plan.actions[id]; syncWriteLocal(id, a.content, a.createdAt); }
+    // 3) 远端删除
+    for (const id of plan.trashIds) syncTrashLocal(id);
+    // 4) 置顶（远端赢了的部分）
+    if (Object.keys(plan.applyPins).length) syncApplyPins(plan.applyPins);
+    // 状态先落盘再推：推失败了下一轮还会重试
+    const st2 = { ...st, notes: plan.notes, pins: plan.pins, cursor: plan.cursor };
+    saveSyncState(st2);
+    // 5) 推
+    const pushNotes = [];
+    const addPush = (id, ns) => {
+      // 墓碑不依赖本地文件：删掉的笔记已经不在 state.notes 里了
+      if (ns.deleted) {
+        pushNotes.push({ noteId: id, baseRev: ns.rev, content: '', createdAt: null, updatedAt: ns.updatedAt, deleted: true });
+        return;
+      }
+      const n = state.notes.find((x) => x.id === id);
+      if (!n) return;
+      const text = requireOk(native('readText', n.path)).content || '';
+      // 和 macOS 端一致：超过单篇上限的不推
+      if (new TextEncoder().encode(text).length > SYNC_PROTOCOL.maxContentBytes) return;
+      pushNotes.push({ noteId: id, baseRev: ns.rev, content: text, createdAt: n.createdAt ?? null, updatedAt: now, deleted: false });
+    };
+    for (const id of plan.pushIds) addPush(id, plan.notes[id] || st2.notes[id] || { rev: 0, updatedAt: now, deleted: false });
+    for (const newId of Object.values(conflictNew)) addPush(newId, plan.notes[newId]);
+    let pushed = 0;
+    if (pushNotes.length || plan.pushPins.length) {
+      const resp = await client.push({ deviceId: st2.deviceId, notes: pushNotes.slice(0, SYNC_PROTOCOL.maxBatch), pins: plan.pushPins.slice(0, SYNC_PROTOCOL.maxBatch) });
+      for (const r of resp.notes || []) {
+        // 不是 applied（conflict）：服务端有了更新的版本，下一轮拉下来走冲突副本
+        if (r.status !== 'applied' || r.rev === undefined || r.rev === null) continue;
+        const sent = pushNotes.find((x) => x.noteId === r.noteId);
+        if (!sent) continue;
+        st2.notes[r.noteId] = { rev: r.rev, sha256: sent.deleted ? '' : contentHash(sent.content), deleted: sent.deleted, updatedAt: sent.updatedAt };
+        pushed++;
+      }
+      for (const r of resp.pins || []) {
+        if (r.status !== 'applied') continue;
+        const sent = plan.pushPins.find((x) => x.noteId === r.noteId);
+        // 记发出去的值（不是服务端回显的）：两边不一致时由下一轮 changes 纠正
+        if (sent) { st2.pins[r.noteId] = { pinned: sent.pinned, updatedAt: sent.updatedAt }; pushed++; }
+      }
+      saveSyncState(st2);
+    }
+    sync.summary = plan.summary + (pushed ? `（已推 ${pushed} 项）` : '');
+    sync.error = '';
+    sync.failures = 0;
+    if (plan.summary !== '已是最新') {
+      sync.syncedAt = now;
+      setStatus(`已同步 · ${sync.summary} ${nowTime(now)}`);
+    }
+    // 让页面跟上磁盘上的变化。只有本地文件真的动了才重读整个库：30 秒轮询不能白读一遍
+    const touched = plan.writeIds.length || plan.trashIds.length || plan.conflictIds.length || Object.keys(plan.applyPins).length;
+    if (touched) {
+      await refreshNotes();
+      if (!state.current && state.notes.length) await openNote(sortNotes(state.notes, state.pins)[0].id);
+      else if (!state.notes.length) $('welcome').hidden = false;
+    }
+    renderList();
+  } catch (err) {
+    sync.failures++;
+    sync.error = err.message || String(err);
+    console.error('sync failed', err);
+  } finally {
+    sync.running = false;
+    renderSyncStatus();
+  }
+}
+
+/** 本地保存 / 删除 / 置顶之后：防抖 2 秒再推（和 macOS 端一致） */
+function syncSchedule(delay = 2000) {
+  if (!syncEnabled()) return;
+  clearTimeout(sync.timer);
+  sync.timer = setTimeout(() => { sync.timer = null; syncRunOnce(); }, delay);
+}
+function syncStop() {
+  clearTimeout(sync.timer); sync.timer = null;
+  clearInterval(sync.poll); sync.poll = null;
+}
+/** 前台每 30 秒轻量拉一次 */
+function syncStartPolling() {
+  syncStop();
+  if (!syncEnabled()) return;
+  sync.poll = setInterval(() => syncRunOnce(), 30000);
+}
+// 原生 EntryAbility.onForeground → notifyWebForeground() 调到这里
+window.__shanjiHapForeground = () => syncRunOnce(true);
+
+function renderSyncStatus() {
+  const el = $('sync-status');
+  const cfg = loadSyncConfig();
+  el.hidden = !cfg.enabled;
+  if (!cfg.enabled) return;
+  let text; let title = ''; let error = false;
+  if (sync.running) text = '↻ 同步中…';
+  else if (sync.error) { text = '↻ 同步失败'; title = sync.error; error = true; }
+  else if (!syncEnabled()) { text = '↻ 同步未配置'; title = '点这里填写服务器地址和 Token'; }
+  else if (sync.syncedAt) { text = `↻ 已同步 ${nowTime(sync.syncedAt)}`; title = sync.summary; }
+  else text = '↻ 未同步';
+  el.textContent = text; el.title = title; el.classList.toggle('error', error);
+}
+
+// ---------- 设置界面 ----------
+function toggleSettings(open = false) {
+  const panel = $('settings');
+  panel.hidden = open ? false : !panel.hidden;
+  if (!panel.hidden) renderSyncSettings();
+}
+function renderSyncSettings() {
+  const cfg = loadSyncConfig();
+  $('sync-enabled').checked = !!cfg.enabled;
+  $('sync-url').value = cfg.serverURL || '';
+  $('sync-token').value = '';
+  $('sync-token').placeholder = syncToken() ? '已保存（留空保持不变）' : '在服务器上 openssl rand -hex 32 生成';
+  syncMessage(sync.error, !!sync.error);
+}
+function syncMessage(text, error = false) {
+  const el = $('sync-message');
+  el.textContent = text || '';
+  el.classList.toggle('error', !!error);
+}
+async function syncTestConnection() {
+  const url = syncBaseUrl($('sync-url').value);
+  const token = String($('sync-token').value || '').trim().toLowerCase() || syncToken() || '';
+  if (!url) return syncMessage('服务器地址格式不对', true);
+  if (!TOKEN_RE.test(token)) return syncMessage('Token 应该是 64 位十六进制（openssl rand -hex 32）', true);
+  $('sync-test').disabled = true;
+  syncMessage('测试中…');
+  try {
+    const h = await makeClient(syncHttp, { baseUrl: url, token }).health();
+    syncMessage(h && h.ok ? `连接正常 · 服务器上 ${h.noteCount} 篇` : '服务器返回异常', !(h && h.ok));
+  } catch (err) {
+    syncMessage(err.message || String(err), true);
+  } finally {
+    $('sync-test').disabled = false;
+  }
+}
+async function syncManualRun() {
+  syncMessage(sync.running ? '正在同步…' : '同步中…');
+  await syncRunOnce(true);
+  syncMessage(sync.error || sync.summary || '已是最新', !!sync.error);
+}
+async function syncSaveSettings() {
+  const enabled = $('sync-enabled').checked;
+  const serverURL = String($('sync-url').value || '').trim();
+  const token = String($('sync-token').value || '').trim().toLowerCase();
+  if (enabled && !syncBaseUrl(serverURL)) return syncMessage('服务器地址格式不对', true);
+  if (token && !TOKEN_RE.test(token)) return syncMessage('Token 应该是 64 位十六进制（openssl rand -hex 32）', true);
+  if (token) {
+    const r = native('setSyncToken', token);
+    if (!r.ok) return syncMessage(`Token 保存失败：${r.err || ''}`, true);
+  }
+  saveSyncConfig({ enabled, serverURL });
+  syncStop();
+  sync.error = ''; sync.failures = 0; sync.summary = ''; sync.syncedAt = 0;
+  renderSyncStatus();
+  if (!syncEnabled()) {
+    return syncMessage(enabled ? '已保存，但还缺服务器地址或 Token，同步没有开启' : '已保存，同步已关闭');
+  }
+  syncStartPolling();
+  syncMessage('已保存，正在同步…');
+  await syncRunOnce(true);
+  syncMessage(sync.error || sync.summary || '已是最新', !!sync.error);
 }
 
 init();

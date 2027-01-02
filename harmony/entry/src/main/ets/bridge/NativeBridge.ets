@@ -4,6 +4,8 @@ import { util } from '@kit.ArkTS';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { webview } from '@kit.ArkWeb';
+import { http } from '@kit.NetworkKit';
+import { preferences } from '@kit.ArkData';
 
 const TAG: string = 'ShanjiNative';
 const DOMAIN: number = 0x0000;
@@ -25,6 +27,19 @@ interface SimpleResult {
 interface ReadResult {
   ok: boolean;
   content?: string;
+  err?: string;
+}
+
+interface HttpResult {
+  ok: boolean;
+  status: number;
+  text: string;
+  err?: string;
+}
+
+interface TokenResult {
+  ok: boolean;
+  token?: string;
   err?: string;
 }
 
@@ -86,6 +101,18 @@ export function clearActiveWebController(controller: webview.WebviewController):
   if (activeController === controller) {
     activeController = null;
   }
+}
+
+/** 切回前台（EntryAbility.onForeground）时让页面拉一次同步。页面还没加载完就跳过，init 里会自己同步 */
+export function notifyWebForeground(): void {
+  const controller = activeController;
+  if (controller === null) {
+    return;
+  }
+  const js = 'window.__shanjiHapForeground && window.__shanjiHapForeground();';
+  controller.runJavaScript(js).catch((err: BusinessError) => {
+    hilog.warn(DOMAIN, TAG, 'runJavaScript foreground failed: %{public}s', err.message);
+  });
 }
 
 function errMessage(err: Object): string {
@@ -605,6 +632,107 @@ export class NativeBridge {
       this.emitPickError(requestId, '选择或导入失败：' + (err.message || JSON.stringify(err)));
     });
     return '';
+  }
+
+  // ---------- 同步：HTTP 与 Token ----------
+  // 页面侧不能直接联网（CSP 不开放 connect-src）：所有请求从这里走 NetworkKit，结果用 runJavaScript 回传。
+  // 只允许 https://，或（局域网/隧道调试时）10. / 192.168. / 172.16-31. 的 http://。公网明文一律拒绝
+  private syncUrlAllowed(url: string): boolean {
+    if (/^https:\/\//i.test(url)) return true;
+    return /^http:\/\/(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(url);
+  }
+
+  private syncPrefsName(): string {
+    return 'shanji-sync';
+  }
+
+  /** 读 Token。没有就返回 ok:true, token:'' */
+  getSyncToken(): string {
+    try {
+      const prefs = preferences.getPreferencesSync(this.ctx, { name: this.syncPrefsName() });
+      const token = prefs.getSync('server-token', '') as string;
+      const r: TokenResult = { ok: true, token: token };
+      return JSON.stringify(r);
+    } catch (err) {
+      const r: TokenResult = { ok: false, err: errMessage(err) };
+      return JSON.stringify(r);
+    }
+  }
+
+  /** 存 Token；空串 = 删除。Token 不进笔记目录、不进 localStorage */
+  setSyncToken(token: string): string {
+    try {
+      const prefs = preferences.getPreferencesSync(this.ctx, { name: this.syncPrefsName() });
+      if (token) {
+        prefs.putSync('server-token', token);
+      } else {
+        prefs.deleteSync('server-token');
+      }
+      prefs.flush();
+      const r: SimpleResult = { ok: true };
+      return JSON.stringify(r);
+    } catch (err) {
+      const r: SimpleResult = { ok: false, err: errMessage(err) };
+      return JSON.stringify(r);
+    }
+  }
+
+  /**
+   * 发一个请求，立刻返回；完成后调用 window.__shanjiHapSyncHttp(requestId, resultJson)。
+   * body 为 null 时不带请求体。只认 GET / POST。
+   */
+  httpRequest(requestId: string, method: string, url: string, token: string, body: string): string {
+    try {
+      if (!requestId) {
+        return JSON.stringify({ ok: false, err: 'requestId 不能为空' } as SimpleResult);
+      }
+      if (!this.syncUrlAllowed(url)) {
+        return JSON.stringify({ ok: false, err: '只允许 https://（或局域网 http://）' } as SimpleResult);
+      }
+      const m = String(method || 'GET').toUpperCase();
+      if (m !== 'GET' && m !== 'POST') {
+        return JSON.stringify({ ok: false, err: '只支持 GET / POST' } as SimpleResult);
+      }
+      const header: Record<string, string> = {
+        'Authorization': 'Bearer ' + token,
+        'Accept': 'application/json'
+      };
+      if (body !== null && body !== undefined) {
+        header['Content-Type'] = 'application/json';
+      }
+      const req = http.createHttp();
+      const options: http.HttpRequestOptions = {
+        method: m === 'GET' ? http.RequestMethod.GET : http.RequestMethod.POST,
+        header: header,
+        extraData: (body === null || body === undefined) ? undefined : body,
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: 15000,
+        readTimeout: 30000
+      };
+      req.request(url, options).then((resp: http.HttpResponse) => {
+        const r: HttpResult = { ok: true, status: Number(resp.responseCode), text: typeof resp.result === 'string' ? resp.result : JSON.stringify(resp.result) };
+        this.deliverSyncHttp(requestId, JSON.stringify(r));
+      }).catch((err: BusinessError) => {
+        const r: HttpResult = { ok: false, status: 0, text: '', err: errMessage(err) };
+        this.deliverSyncHttp(requestId, JSON.stringify(r));
+      }).finally(() => {
+        req.destroy();
+      });
+      return JSON.stringify({ ok: true } as SimpleResult);
+    } catch (err) {
+      return JSON.stringify({ ok: false, err: errMessage(err) } as SimpleResult);
+    }
+  }
+
+  private deliverSyncHttp(requestId: string, payload: string): void {
+    if (this.controller === null) {
+      return;
+    }
+    const js = 'window.__shanjiHapSyncHttp && window.__shanjiHapSyncHttp(' +
+      JSON.stringify(requestId) + ',' + JSON.stringify(payload) + ');';
+    this.controller.runJavaScript(js).catch((err: BusinessError) => {
+      hilog.warn(DOMAIN, TAG, 'runJavaScript sync http failed: %{public}s', errMessage(err));
+    });
   }
 
   openExternal(url: string): string {

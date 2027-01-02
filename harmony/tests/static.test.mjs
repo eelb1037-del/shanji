@@ -64,3 +64,38 @@ test('页面引用本地 CSS/JS，不依赖远程资源', () => {
   assert.match(html, /type="module" src="\.\/app\.mjs"/);
   assert.equal(/https?:\/\//.test(html.replace(/Content-Security-Policy[\s\S]*?>/, '')), false);
 });
+
+// 下面三条是「编译能过、只有真机上才会暴露」的那类错：代理名单、元素 id、原生回调页面里有没有。
+test('页面调用的每个原生方法都在 Index.ets 的代理名单里', () => {
+  const app = fs.readFileSync(new URL('app.mjs', root), 'utf8');
+  const index = fs.readFileSync(new URL('../../../ets/pages/Index.ets', root), 'utf8');
+  const methodList = index.split('methodList: [')[1].split(']')[0];
+  const registered = new Set([...methodList.matchAll(/'([A-Za-z]+)'/g)].map((m) => m[1]));
+  const called = new Set([
+    ...[...app.matchAll(/native\('([A-Za-z]+)'/g)].map((m) => m[1]),
+    ...[...app.matchAll(/\bN\.([A-Za-z]+)\(/g)].map((m) => m[1]),
+  ]);
+  for (const name of called) assert.ok(registered.has(name), `页面调用了 shanjiNative.${name}()，但 Index.ets 没把它注册进 methodList`);
+});
+
+test('页面用到的每个元素 id 都在 index.html 里', () => {
+  const app = fs.readFileSync(new URL('app.mjs', root), 'utf8');
+  for (const [, id] of app.matchAll(/\$\('([a-z-]+)'\)/g)) {
+    assert.ok(html.includes(`id="${id}"`), `app.mjs 用到了 #${id}，index.html 里没有`);
+  }
+});
+
+test('原生侧调用的每个页面回调，app.mjs 里都有定义', () => {
+  const app = fs.readFileSync(new URL('app.mjs', root), 'utf8');
+  const nativeSource = fs.readFileSync(new URL('../../../ets/bridge/NativeBridge.ets', root), 'utf8');
+  const defined = new Set([...app.matchAll(/window\.(__shanjiHap[A-Za-z]+) =/g)].map((m) => m[1]));
+  for (const [, name] of nativeSource.matchAll(/(__shanjiHap[A-Za-z]+)/g)) {
+    assert.ok(defined.has(name), `NativeBridge.ets 调用 ${name}()，app.mjs 里没有定义`);
+  }
+});
+
+test('页面走原生桥联网，就要声明 INTERNET 权限', () => {
+  const app = fs.readFileSync(new URL('app.mjs', root), 'utf8');
+  const module = fs.readFileSync(new URL('../../../module.json5', root), 'utf8');
+  if (/native\('httpRequest'/.test(app)) assert.match(module, /ohos\.permission\.INTERNET/);
+});

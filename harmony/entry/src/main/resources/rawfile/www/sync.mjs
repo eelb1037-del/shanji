@@ -242,8 +242,9 @@ export function computePlan({ snapshot, remoteNotes = [], remotePins = [], state
 // ---------- 客户端：http 函数注入（WebView 里走原生桥，测试里直接 fetch） ----------
 /**
  * @param {(method: string, url: string, headers: object, body: string|null) => Promise<{status: number, text: string}>} http
+ * @param {{baseUrl: string, token: string, pageSize?: number}} options  pageSize：/changes 每页条数。鸿蒙端整页响应要经原生桥回传，页小一点保险
  */
-export function makeClient(http, { baseUrl, token }) {
+export function makeClient(http, { baseUrl, token, pageSize = 0 }) {
   const base = String(baseUrl).replace(/\/+$/, '');
   async function request(method, path, body) {
     const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
@@ -258,12 +259,13 @@ export function makeClient(http, { baseUrl, token }) {
     }
     return JSON.parse(res.text);
   }
+  const limit = Number.isSafeInteger(pageSize) && pageSize > 0 ? `&limit=${pageSize}` : '';
   return {
     async health() { return request('GET', '/api/v1/health', null); },
     async changes(since) {
       let cursor = since; const notes = []; const pins = [];
       for (let i = 0; i < 1000; i++) {
-        const page = await request('GET', `/api/v1/changes?since=${cursor}`, null);
+        const page = await request('GET', `/api/v1/changes?since=${cursor}${limit}`, null);
         notes.push(...page.notes); pins.push(...page.pins); cursor = page.cursor;
         if (!page.hasMore) break;
       }

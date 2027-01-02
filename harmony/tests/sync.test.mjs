@@ -153,4 +153,9 @@ test('客户端：401 / 5xx / 4xx 的分类，changes 翻页', async () => {
   assert.ok(calls.every((x) => x.hasAuth === `Bearer ${'a'.repeat(64)}`));
   assert.equal(calls[1].url, 'https://sync.example/api/v1/changes?since=0', 'base 末尾斜杠去掉了');
   await assert.rejects(c.push({ notes: [] }), (e) => e.code === 'server');
+  const urls = [];
+  const c2 = makeClient(async (m, u) => { urls.push(u); return { status: 200, text: JSON.stringify({ ok: true, cursor: 1, hasMore: false, notes: [], pins: [] }) }; },
+    { baseUrl: 'https://sync.example', token: 't', pageSize: 20 });
+  await c2.changes(0);
+  assert.equal(urls[0], 'https://sync.example/api/v1/changes?since=0&limit=20', 'pageSize：每页少拉几条（鸿蒙端的响应要经原生桥回传）');
 });

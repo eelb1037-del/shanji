@@ -44,6 +44,7 @@
         </div>
         <footer class="statusbar">
           <span id="save-status">准备就绪</span>
+          <span id="sync-status" title="服务器同步" hidden></span>
           <span id="note-count">0 篇笔记</span>
           <span id="word-count">0 字</span>
         </footer>
@@ -67,7 +68,24 @@
     <label>行距 <output id="line-height-value">1.7</output>
       <input id="line-height" type="range" min="1.4" max="2.1" step="0.1" value="1.7">
     </label>
-    <p class="settings-note">笔记以独立 .md 文件保存在应用沙箱；无需账号，不联网。</p>
+    <p class="settings-note">笔记以独立 .txt 文件保存在应用沙箱，无需账号。不开启下面的服务器同步就不联网。</p>
+    <div class="settings-section">
+      <strong>服务器同步</strong>
+      <label class="settings-check"><input id="sync-enabled" type="checkbox">启用服务器同步</label>
+      <label>服务器地址
+        <input id="sync-url" type="text" inputmode="url" placeholder="服务器地址（不写协议默认 https）" autocomplete="off" spellcheck="false">
+      </label>
+      <label>Token
+        <input id="sync-token" type="password" autocomplete="off" spellcheck="false" placeholder="在服务器上 openssl rand -hex 32 生成">
+      </label>
+      <div class="settings-actions">
+        <button id="sync-test">测试连接</button>
+        <button id="sync-now">立即同步</button>
+        <button id="sync-save" class="primary">保存</button>
+      </div>
+      <p id="sync-message" class="settings-note"></p>
+      <p class="settings-note">开启后笔记正文会以明文（走 HTTPS）存到你的服务器上，密码、私钥这类东西不要记进闪记。Token 保存在应用沙箱里（未加密）。</p>
+    </div>
   </section>
 
   <div id="fatal" class="fatal" hidden></div>

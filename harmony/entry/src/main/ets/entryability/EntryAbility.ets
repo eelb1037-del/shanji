@@ -1,7 +1,7 @@
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { NativeBridge } from '../bridge/NativeBridge';
+import { NativeBridge, notifyWebForeground } from '../bridge/NativeBridge';
 
 const TAG: string = 'ShanjiAbility';
 
@@ -24,6 +24,10 @@ export default class EntryAbility extends UIAbility {
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     this.handleWant(want, true);
+  }
+
+  onForeground(): void {
+    notifyWebForeground();
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
