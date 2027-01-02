@@ -6,8 +6,10 @@
 [![Release](https://img.shields.io/github/v/release/eelb1037/shanji?label=%E6%9C%80%E6%96%B0%E7%89%88)](https://github.com/eelb1037/shanji/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-「最快从打开到输入」的中文记事本。无账号、无数据库、不联网:
+「最快从打开到输入」的中文记事本。无账号、无数据库、默认不联网:
 **每条笔记就是你文件夹里的一个 .md 文件**,数据完全属于你。
+
+> 可选的自托管跨端同步(macOS ↔ HarmonyOS):见 [`docs/sync.md`](docs/sync.md)。默认关闭;开启后正文以明文存在你自己的服务器上。
 
 > CI:推送到 main 会自动跑测试并构建 .app 做验证,不保存构建产物(见 `.github/workflows/ci.yml`)。
 > 下载安装包:见 [Releases](https://github.com/eelb1037/shanji/releases)。
@@ -102,6 +104,7 @@ open build/闪记.app
 - 本地测试：`npm run test:harmony`；构建：`npm run build:harmony`；本机测试签名：`npm run sign:harmony`。
 - 产物：`harmony/dist/Shanji-<版本>-unsigned.hap` 与 `Shanji-<版本>-debug-signed.hap`。
 - 当前为本地记事 MVP：只创建/加载/导入 `.txt`（正文支持 Markdown 预览），支持新建/编辑/自动保存、搜索、置顶、删除、主题与字号设置。历史快照、随机回顾和菜单栏速记等 macOS 高级能力尚未移植。
+- 可选的服务器同步已实现（`www/sync.mjs` + 原生 HTTP 桥，见 [`docs/sync.md`](docs/sync.md)）；ArkTS 可在本机编译，真机验证待完成。
 - 详见 `harmony/README.md`。
 
 ## 发版
@@ -111,7 +114,8 @@ open build/闪记.app
 - 推送 `main` 或提交 PR 时，`.github/workflows/ci.yml` 在 macOS runner 上运行：
   - `npm ci --ignore-scripts`：安装数据格式校验依赖；
   - `./test.sh`：数据层逻辑测试 + 编辑器行为测试 + 整个应用类型检查；
-  - `npm run test:harmony`：HarmonyOS 核心逻辑与跨平台数据格式测试；
+  - `npm run test:harmony`：HarmonyOS 核心逻辑、跨平台数据格式、同步计划与鸿蒙页面层端到端（Node 24）；
+  - `npm test --prefix sync-server`：同步服务端；
   - `./build.sh`：构建 `build/闪记.app`。
 - CI 只验证，不会上传构建产物，也不会自动创建 Release。
 

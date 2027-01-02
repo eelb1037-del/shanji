@@ -22,6 +22,7 @@
 ├── .history/<noteId>/<UTC时间戳>.md
 ├── .assets/                      # 正文引用的本地附件
 ├── .seeded                       # macOS 欢迎笔记初始化标记
+├── .shanji-sync.json             # 可选：服务器同步状态，每台设备各一份，不属于可移植数据（见 sync.md）
 ├── <文件名>.md                   # macOS 正文
 └── <文件名>.txt                  # HarmonyOS 正文
 ```
