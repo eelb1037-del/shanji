@@ -44,6 +44,8 @@ struct SyncChangesResponse: Codable {
     let hasMore: Bool
     let notes: [SyncRemoteNote]
     let pins: [SyncRemotePin]
+    /// 服务端此刻的最大 seq。比本地游标还小 = 服务端从备份恢复过，要从头拉（老服务端不带回这个字段）
+    var upper: Int? = nil
 }
 
 struct SyncPushNote: Codable, Equatable {
@@ -115,11 +117,29 @@ struct SyncStateFile: Codable, Equatable {
     var schemaVersion: Int
     var deviceId: String
     var cursor: Int
+    /// 本机见过的服务端最大 seq。服务端的 upper 比它还小 = 服务端从备份恢复过。
+    /// 不能拿 cursor 代替：推送不会前移 cursor，只推不拉的设备 cursor 可能一直是 0
+    var maxSeqSeen: Int
     var notes: [String: SyncNoteState]
     var pins: [String: SyncPinState]
 
     static func initial(deviceId: String) -> SyncStateFile {
-        SyncStateFile(schemaVersion: SyncProtocol.version, deviceId: deviceId, cursor: 0, notes: [:], pins: [:])
+        SyncStateFile(schemaVersion: SyncProtocol.version, deviceId: deviceId, cursor: 0, maxSeqSeen: 0, notes: [:], pins: [:])
+    }
+
+    // 老状态文件没有 maxSeqSeen：解码时补 0
+    init(schemaVersion: Int, deviceId: String, cursor: Int, maxSeqSeen: Int, notes: [String: SyncNoteState], pins: [String: SyncPinState]) {
+        self.schemaVersion = schemaVersion; self.deviceId = deviceId; self.cursor = cursor
+        self.maxSeqSeen = maxSeqSeen; self.notes = notes; self.pins = pins
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decode(Int.self, forKey: .schemaVersion)
+        deviceId = try c.decode(String.self, forKey: .deviceId)
+        cursor = try c.decodeIfPresent(Int.self, forKey: .cursor) ?? 0
+        maxSeqSeen = try c.decodeIfPresent(Int.self, forKey: .maxSeqSeen) ?? cursor
+        notes = try c.decodeIfPresent([String: SyncNoteState].self, forKey: .notes) ?? [:]
+        pins = try c.decodeIfPresent([String: SyncPinState].self, forKey: .pins) ?? [:]
     }
 }
 
@@ -195,7 +215,11 @@ final class SyncClient {
     var interceptor: ((URLRequest) -> (Int, Data))?
 
     init(baseURL: URL, token: String, session: URLSession? = nil) {
-        self.baseURL = baseURL
+        // 去掉末尾的斜杠：用户填 https://host:8446/ 时，health 走 appendingPathComponent 没事，
+        // 带 ?since= 的 changes 却会拼出 //api/v1/changes，被 Caddy 的路径白名单 404
+        var text = baseURL.absoluteString
+        while text.hasSuffix("/") { text.removeLast() }
+        self.baseURL = URL(string: text) ?? baseURL
         self.token = token
         if let session {
             self.session = session
@@ -209,14 +233,14 @@ final class SyncClient {
     }
 
     func request(_ method: String, path: String, body: Data? = nil) async throws -> Data {
-        guard var components = URLComponents(url: baseURL.appendingPathComponent(path), resolvingAgainstBaseURL: false) else {
-            throw SyncError.badUrl
-        }
-        // path 里带了 ?since= 这样的查询串时 URLComponents 会把它当成路径的一部分，手动拆开
-        if let q = path.firstIndex(of: "?") {
-            components.path = baseURL.path + path[path.startIndex..<q]
-            components.percentEncodedQuery = String(path[path.index(after: q)...])
-        }
+        // 手拼 components：appendingPathComponent 会把 ?since= 当成路径的一部分去转义
+        var components = URLComponents()
+        components.scheme = baseURL.scheme
+        components.host = baseURL.host
+        components.port = baseURL.port
+        let q = path.firstIndex(of: "?")
+        components.path = baseURL.path + path[..<(q ?? path.endIndex)]
+        if let q { components.percentEncodedQuery = String(path[path.index(after: q)...]) }
         guard let url = components.url else { throw SyncError.badUrl }
         var req = URLRequest(url: url)
         req.httpMethod = method
@@ -266,20 +290,23 @@ final class SyncClient {
         }
     }
 
-    /// 追平 since 之后的所有变更，循环到 hasMore 为 false
-    func changes(since: Int) async throws -> (cursor: Int, notes: [SyncRemoteNote], pins: [SyncRemotePin]) {
+    /// 追平 since 之后的所有变更，循环到 hasMore 为 false。
+    /// 同时返回服务端此刻的最大 seq（老服务端不回 upper 时为 nil），调用方拿它和本机见过的最大 seq 比，判断服务端有没有回滚
+    func changes(since: Int) async throws -> (cursor: Int, notes: [SyncRemoteNote], pins: [SyncRemotePin], upper: Int?) {
         var cursor = since
         var notes: [SyncRemoteNote] = []
         var pins: [SyncRemotePin] = []
+        var upper: Int?
         for _ in 0..<1000 {
             let data = try await request("GET", path: "/api/v1/changes?since=\(cursor)")
             let page = try JSONDecoder().decode(SyncChangesResponse.self, from: data)
+            upper = page.upper ?? upper
             notes.append(contentsOf: page.notes)
             pins.append(contentsOf: page.pins)
             cursor = page.cursor
             if !page.hasMore { break }
         }
-        return (cursor, notes, pins)
+        return (cursor, notes, pins, upper)
     }
 
     func push(_ push: SyncPushRequest) async throws -> SyncPushResponse {
@@ -438,9 +465,9 @@ enum SyncPlanner {
                 // 本地没有、远端没有、也不是本地删的：什么都不做（可能是只在 pins 里出现过的 id）
                 action = .none
             case (false, _, true, nil):
-                // 本地删了（且远端没有更新的版本）：推删除。不能拉回来——那会把用户刚删的笔记复活
+                // 本地删了（且远端没有更新的版本）：推删除。不能拉回来——那会把用户刚删的笔记复活。
+                // 状态先不改成墓碑：等推送 applied 之后协调器再记，推失败了下一轮才会重试
                 action = .pushDelete
-                newState = SyncNoteState(rev: st.rev, sha256: "", deleted: true, updatedAt: now)
             case (true, false, _, nil):
                 // 本地没变：什么都不做
                 action = .none
@@ -502,35 +529,39 @@ enum SyncPlanner {
             let localTime = snapshot.pins[noteId]
             let localPinned = localTime != nil
             let rp = remotePinById[noteId]
-            // 本地相对上次确认有没有变：置顶状态不同，或时间不同（togglePin 每次都会给新时间）
+            // 本地相对上次确认有没有变：置顶状态不同，或时间不同
             let localPinChanged = localPinned != pst.pinned || (localTime != nil && localTime != pst.updatedAt)
-            // 本地取消了置顶时磁盘上已经没有这条记录，拿不到「何时取消」；用 now 参与比较。
-            // 不能用 0：那样永远比不过远端，本地的取消就会被远端盖回去
-            let localEffectiveTime = localTime ?? now
+            // 本地改动的时间一律取 now：.pins.json 不记时间，拿不到「何时点的」。不能用上次确认的时间，
+            // 更不能用 0（新置顶会带着 1970 年的时间戳，永远输给任何带真实时间的远端记录）
+            let changedAt = now
+            // 待推的置顶不改 pinStates：applied 之后协调器再记，推失败了下一轮才会重试
             if let rp {
-                if localPinChanged && localEffectiveTime >= rp.updatedAt {
-                    plan.pushPins.append(SyncPushPin(noteId: noteId, pinned: localPinned, updatedAt: localEffectiveTime))
-                    pinStates[noteId] = SyncPinState(pinned: localPinned, updatedAt: localEffectiveTime)
+                if localPinChanged && changedAt >= rp.updatedAt {
+                    plan.pushPins.append(SyncPushPin(noteId: noteId, pinned: localPinned, updatedAt: changedAt))
                 } else {
                     if localPinned != rp.pinned { plan.applyPins[noteId] = rp.pinned }
                     pinStates[noteId] = SyncPinState(pinned: rp.pinned, updatedAt: rp.updatedAt)
                 }
             } else if localPinChanged {
-                plan.pushPins.append(SyncPushPin(noteId: noteId, pinned: localPinned, updatedAt: localEffectiveTime))
-                pinStates[noteId] = SyncPinState(pinned: localPinned, updatedAt: localEffectiveTime)
+                plan.pushPins.append(SyncPushPin(noteId: noteId, pinned: localPinned, updatedAt: changedAt))
             }
         }
 
         plan.states = states
         plan.pinStates = pinStates
+        plan.summary = summarize(plan)
+        return plan
+    }
+
+    /// 汇总文案。协调器过滤掉本轮跳过的条目后要重新算
+    static func summarize(_ plan: SyncPlan) -> String {
         var parts: [String] = []
         if !plan.writeIds.isEmpty { parts.append("拉取 \(plan.writeIds.count) 篇") }
         if !plan.trashIds.isEmpty { parts.append("删除 \(plan.trashIds.count) 篇") }
         if !plan.conflicts.isEmpty { parts.append("\(plan.conflicts.count) 篇冲突已另存") }
         let pushing = plan.pushIds.count + plan.conflicts.count + plan.pushPins.count
         if pushing > 0 { parts.append("推送 \(pushing) 项") }
-        plan.summary = parts.isEmpty ? "已是最新" : parts.joined(separator: "，")
-        return plan
+        return parts.isEmpty ? "已是最新" : parts.joined(separator: "，")
     }
 }
 
@@ -550,6 +581,8 @@ final class SyncCoordinator {
     let store: NoteStore
     let client: SyncClient
     let stateURL: URL
+    /// 这份状态属于哪个笔记目录。目录被切换后就不能再照它跑（见 runOnceThrowing 开头）
+    let folder: URL
     private(set) var state: SyncStateFile
     var deviceId: String { state.deviceId }
     /// 测试注入：新 noteId 怎么生成
@@ -561,12 +594,15 @@ final class SyncCoordinator {
     private(set) var lastResult: SyncRunResult?
     /// 上一轮的计划（测试诊断用）
     private(set) var debugLastPlan: SyncPlan?
+    /// 上一轮是否检测到服务端回滚（测试诊断用）
+    private(set) var debugRolledBack = false
 
     /// 读状态文件；不存在就新建（deviceId 用传入的或新生成）
     init(store: NoteStore, client: SyncClient, stateURL: URL, deviceId: String) throws {
         self.store = store
         self.client = client
         self.stateURL = stateURL
+        self.folder = store.syncFolder.standardizedFileURL
         if let data = try? Data(contentsOf: stateURL) {
             let decoded = try JSONDecoder().decode(SyncStateFile.self, from: data)
             guard decoded.schemaVersion == SyncProtocol.version else {
@@ -624,10 +660,42 @@ final class SyncCoordinator {
     }
 
     private func runOnceThrowing() async throws -> SyncRunResult {
+        // 目录被切换过：内存里的 state 属于旧目录，照着它跑会把旧目录的笔记全判成「本地删除」、推成墓碑。
+        // 这里只拦住；重建协调器由 SyncController 负责
+        guard store.syncFolder.standardizedFileURL == folder else {
+            throw SyncError.io("笔记目录已切换，等待重新加载同步状态")
+        }
         guard let snapshot = try? scan() else { throw SyncError.io("读取本地笔记失败") }
-        let pulled = try await client.changes(since: state.cursor)
-        let plan = SyncPlanner.compute(snapshot: snapshot, remoteNotes: pulled.notes, remotePins: pulled.pins,
+        var pulled = try await client.changes(since: state.cursor)
+        // 服务端的最大 seq 比本机见过的还小：它从备份恢复过。从头拉一遍完整状态
+        debugRolledBack = false
+        if let upper = pulled.upper, upper < state.maxSeqSeen {
+            debugRolledBack = true
+            pulled = try await client.changes(since: 0)
+            // 重拉结果里没有、本地却记着 rev>0 的笔记，服务端已经没有它们了：把 rev 归零，计划器才会当成新笔记重推。
+            // 本地是墓碑的不动（服务端也没有，没什么可删）
+            let seen = Set(pulled.notes.map(\.noteId))
+            for (id, var st) in state.notes where st.rev > 0 && !seen.contains(id) && !st.deleted {
+                st.rev = 0
+                state.notes[id] = st
+            }
+        }
+        var plan = SyncPlanner.compute(snapshot: snapshot, remoteNotes: pulled.notes, remotePins: pulled.pins,
                                        state: state, cursor: pulled.cursor, now: now())
+        // 正在编辑且有未保存草稿的那篇，本轮跳过：不能动它的磁盘文件，更不能先写冲突副本——
+        // 否则这一轮写到一半抛错、状态没存，下一轮会再写一份副本。它的状态保持原样，等草稿保存后再按冲突处理。
+        // 游标也要卡在它的远端变更之前：越过去的话，草稿保存后就再也拉不到那条更新，会被当成「远端没提」直接推
+        if store.syncCurrentHasUnsavedDraft, let id = store.selectedId {
+            let touched = plan.actions[id] != nil || plan.conflicts[id] != nil
+            plan.actions[id] = nil
+            plan.conflicts[id] = nil
+            plan.states[id] = state.notes[id]
+            if touched, let rn = pulled.notes.first(where: { $0.noteId == id }) {
+                plan.cursor = min(plan.cursor, max(state.cursor, rn.seq - 1))
+            }
+            plan.summary = SyncPlanner.summarize(plan)
+            if touched { plan.summary += "（1 篇正在编辑，稍后处理）" }
+        }
         debugLastPlan = plan
 
         // 1) 冲突：本地版本另存为新笔记（新 noteId，之后推上去）
@@ -662,10 +730,12 @@ final class SyncCoordinator {
         // 4) 置顶（远端赢了的部分）
         if !plan.applyPins.isEmpty { try store.syncApplyPins(plan.applyPins) }
 
-        // 状态先落盘再推：推失败了下一轮还会重试这些（它们仍是 dirty）
+        // 远端已应用的部分先落盘再推。待推的本地删除 / 置顶此刻还没进状态（计划器不改，见 compute），
+        // 所以推送失败的话下一轮仍会把它们当成待推项重试
         state.notes = plan.states
         state.pins = plan.pinStates
         state.cursor = plan.cursor
+        if let upper = pulled.upper { state.maxSeqSeen = max(state.maxSeqSeen, upper) }
         try saveState()
 
         // 5) 推送
@@ -681,7 +751,7 @@ final class SyncCoordinator {
                                               updatedAt: now(), deleted: false))
             case .pushDelete:
                 pushNotes.append(SyncPushNote(noteId: noteId, baseRev: st?.rev ?? 0, content: "", createdAt: nil,
-                                              updatedAt: st?.updatedAt ?? now(), deleted: true))
+                                              updatedAt: now(), deleted: true))
             default: continue
             }
         }
@@ -695,11 +765,11 @@ final class SyncCoordinator {
         if pushPins.count > SyncProtocol.maxBatch { pushPins = Array(pushPins.prefix(SyncProtocol.maxBatch)) }
 
         var pushed = 0
+        var rejected: [String] = []
         if !pushNotes.isEmpty || !pushPins.isEmpty {
             let req = SyncPushRequest(deviceId: state.deviceId, notes: pushNotes, pins: pushPins)
             let resp = try await client.push(req)
             for r in resp.notes {
-                let st = state.notes[r.noteId] ?? SyncNoteState(rev: 0, sha256: "", deleted: false, updatedAt: 0)
                 switch r.status {
                 case "applied":
                     // 新推上去的笔记在 state.notes 里还没有条目，不能 guard 掉：否则 rev 永远记不成，
@@ -709,17 +779,31 @@ final class SyncCoordinator {
                                                               sha256: n.deleted ? "" : SyncHash.sha256(n.content),
                                                               deleted: n.deleted, updatedAt: n.updatedAt)
                     }
+                    // 自己推上去的变更不会出现在自己的拉取里，maxSeqSeen 只能从这里跟上
+                    if let seq = r.seq { state.maxSeqSeen = max(state.maxSeqSeen, seq) }
                     pushed += 1
+                case "conflict" where r.serverNote == nil:
+                    // 服务端根本没有这篇（它从备份恢复过）：把 rev 归零，下一轮当新笔记重推。
+                    // 不归零的话每次都带着 baseRev>0 被拒，这篇永远同步不上去
+                    if var st = state.notes[r.noteId], pushNotes.contains(where: { $0.noteId == r.noteId }) {
+                        st.rev = 0
+                        state.notes[r.noteId] = st
+                    }
                 case "conflict":
                     // 服务端有了更新的版本：下一轮拉下来时本地仍是 dirty，会走冲突副本路径
                     break
                 default:
-                    break
+                    if let m = r.message, !m.isEmpty { rejected.append("\(r.noteId)：\(m)") }
                 }
             }
-            for r in resp.pins where r.status == "applied" {
+            for r in resp.pins {
+                guard r.status == "applied" else {
+                    if let m = r.message, !m.isEmpty { rejected.append("\(r.noteId)：\(m)") }
+                    continue
+                }
                 if let p = pushPins.first(where: { $0.noteId == r.noteId }) {
                     state.pins[r.noteId] = SyncPinState(pinned: p.pinned, updatedAt: p.updatedAt)
+                    if let seq = r.seq { state.maxSeqSeen = max(state.maxSeqSeen, seq) }
                     pushed += 1
                 }
             }
@@ -728,6 +812,7 @@ final class SyncCoordinator {
 
         var summary = plan.summary
         if pushed > 0 { summary += "（已推 \(pushed) 项）" }
+        if !rejected.isEmpty { summary += "（\(rejected.count) 项被服务器拒绝：\(rejected[0])）" }
         return SyncRunResult(ok: true, summary: summary, error: nil)
     }
 

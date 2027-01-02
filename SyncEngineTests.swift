@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 /// 同步计划（SyncPlanner.compute）的测试。纯逻辑：不碰磁盘、不碰网络。
 /// 按状态矩阵逐格覆盖，再加冲突、幂等重试、置顶 LWW。
@@ -8,7 +9,7 @@ extension RunTests {
         let now: Int64 = 1_760_000_100_000
         let h = SyncHash.sha256
         func state(_ notes: [String: SyncNoteState], pins: [String: SyncPinState] = [:], cursor: Int = 0) -> SyncStateFile {
-            SyncStateFile(schemaVersion: 1, deviceId: "dev-test", cursor: cursor, notes: notes, pins: pins)
+            SyncStateFile(schemaVersion: 1, deviceId: "dev-test", cursor: cursor, maxSeqSeen: cursor, notes: notes, pins: pins)
         }
         func ns(rev: Int, hash: String, deleted: Bool = false, updatedAt: Int64 = 1) -> SyncNoteState {
             SyncNoteState(rev: rev, sha256: hash, deleted: deleted, updatedAt: updatedAt)
@@ -50,7 +51,9 @@ extension RunTests {
             let st = state(["a": ns(rev: 3, hash: h("被删的内容"))])
             let p = plan(snap(contents: [:]), [], [], st)
             check(p.actions["a"] == .pushDelete, "本地删了 → 推删除")
-            check(p.states["a"]?.deleted == true && p.states["a"]?.updatedAt == now, "状态记成墓碑，时间是本地删除时间")
+            // 状态此刻不能变成墓碑：要等推送 applied 之后协调器再记。提前记的话，推送一失败
+            // 下一轮就以为已经删成功，这次删除永远推不上去
+            check(p.states["a"] == st.notes["a"], "推送前状态保持原样（墓碑等 applied 之后才记）")
         }
         do {
             // 服务端早就是墓碑、本地也没有：不再推
@@ -151,20 +154,23 @@ extension RunTests {
 
         // ---- 置顶 ----
         do {
-            let p = plan(snap(contents: ["a": "x"], pins: ["a": 500]))
-            check(p.pushPins == [SyncPushPin(noteId: "a", pinned: true, updatedAt: 500)], "本地新置顶、远端没提 → 推")
-            check(p.pinStates["a"] == SyncPinState(pinned: true, updatedAt: 500), "置顶状态对齐")
+            // 本地置顶时间取 now：scan() 给首次置顶的本地时间是 0（.pins.json 不记时间）。
+            // 以前直接拿这个时间推，新置顶带着 1970 年的时间戳，永远输给远端任何带真实时间的取消置顶
+            let p = plan(snap(contents: ["a": "x"], pins: ["a": 0]))
+            check(p.pushPins == [SyncPushPin(noteId: "a", pinned: true, updatedAt: now)], "本地新置顶、远端没提 → 推，时间用 now（实际 \(p.pushPins.first?.updatedAt ?? -1)）")
+            check(p.pinStates["a"] == nil, "推送前不改置顶状态（等 applied）")
+        }
+        do {
+            // 本地取消置顶 + 远端有一条旧的置顶：本地赢，且不被回灌
+            let st = state(["a": ns(rev: 1, hash: h("x"))], pins: ["a": SyncPinState(pinned: true, updatedAt: 500)])
+            let p = plan(snap(contents: ["a": "x"], pins: [:]), [], [rpin("a", true, 700)], st)
+            check(p.pushPins == [SyncPushPin(noteId: "a", pinned: false, updatedAt: now)], "本地取消了置顶（磁盘上已不在 pins 里）→ 推「未置顶」，时间用 now")
+            check(p.pinStates["a"] == st.pins["a"] && p.applyPins.isEmpty, "推送前不改置顶状态、也不回写本地")
         }
         do {
             let p = plan(snap(contents: ["a": "x"]), [], [rpin("a", true, 900)])
             check(p.applyPins == ["a": true] && p.pushPins.isEmpty, "远端置顶、本地没动 → 接受")
             check(p.pinStates["a"] == SyncPinState(pinned: true, updatedAt: 900), "置顶状态对齐远端")
-        }
-        do {
-            // 两边都动了置顶，本地时间更新：本地赢
-            let st = state(["a": ns(rev: 1, hash: h("x"))], pins: ["a": SyncPinState(pinned: true, updatedAt: 500)])
-            let p = plan(snap(contents: ["a": "x"], pins: [:]), [], [rpin("a", true, 700)], st)
-            check(p.pushPins == [SyncPushPin(noteId: "a", pinned: false, updatedAt: now)], "本地取消了置顶（磁盘上已不在 pins 里）→ 推「未置顶」，时间用 now")
         }
         do {
             // 远端时间更新：远端赢
@@ -201,6 +207,9 @@ extension RunTests {
         var seq = 0
         var pushes: [SyncPushRequest] = []
         var failing = false
+        /// 模拟服务端回滚后 seq 反而更大（比如恢复的是更新的备份）或不回 upper 的老服务端：
+        /// 客户端没法靠 upper 发现回滚，只能靠推送被拒（conflict + serverNote null）把 rev 归零
+        var hideUpper = false
 
         private func remote(_ id: String) -> SyncRemoteNote {
             let r = rows[id]!
@@ -224,7 +233,13 @@ extension RunTests {
             let pinsOut = pins.filter { $0.value.seq > since }
                 .map { SyncRemotePin(noteId: $0.key, pinned: $0.value.pinned, updatedAt: $0.value.updatedAt, seq: $0.value.seq) }
                 .sorted { $0.seq < $1.seq }
-            return SyncChangesResponse(ok: true, cursor: seq, hasMore: false, notes: notes, pins: pinsOut)
+            return SyncChangesResponse(ok: true, cursor: seq, hasMore: false, notes: notes, pins: pinsOut, upper: hideUpper ? nil : seq)
+        }
+        /// 模拟服务端从备份恢复：整个库退回到某个 seq 之前
+        func rollback(to seq: Int) {
+            rows = rows.filter { $0.value.seq <= seq }
+            pins = pins.filter { $0.value.seq <= seq }
+            self.seq = seq
         }
         func push(_ req: SyncPushRequest) -> SyncPushResponse {
             pushes.append(req)
@@ -288,6 +303,18 @@ extension RunTests {
             return (404, Data())
         }
     }
+
+    /// 在主线程上等一轮同步跑完：泵 RunLoop 让 @MainActor 的 Task 能执行（不能用 semaphore 阻塞主线程，会死锁）
+    private static func pump(_ body: @escaping @MainActor () async -> Void) {
+        var done = false
+        Task { @MainActor in await body(); done = true }
+        let deadline = Date().addingTimeInterval(10)
+        while !done && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+        }
+    }
+    private final class Collector { var items: [String] = []; func append(_ s: String) { items.append(s) } }
+    private static func collector() -> Collector { Collector() }
 
     @MainActor
     static func syncCoordinatorTests(check: (Bool, String) -> Void, log: (String) -> Void) {
@@ -450,5 +477,315 @@ extension RunTests {
             check(!names.contains(".shanji-sync.json"), "备份 ZIP 不包含 .shanji-sync.json")
             check(names.contains("备份测试.md"), "备份里有笔记正文（确认确实读到了 ZIP 的目录）")
         }
+
+        // 7. 断网时的删除和置顶：推送失败不能把状态记成「已确认」，否则永远不会重推
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let store = makeStore(dir); let server = FakeServer(); let c = makeCoordinator(store, server)
+            let a = write(store, "要删的", "a")!
+            let b = write(store, "要置顶的", "b")!
+            _ = run(c)
+            check(server.rows[a] != nil && server.rows[b] != nil, "两篇先推上去")
+            clock += 1000
+            store.delete(id: a)
+            store.togglePin(b)
+            server.failing = true
+            let r1 = run(c)
+            check(!r1.ok, "断网：这一轮失败")
+            check(c.state.notes[a]?.deleted == false, "状态文件里 a 仍是未删除（墓碑要等推送成功才记）")
+            check(c.state.pins[b]?.pinned != true, "状态文件里 b 仍是未置顶（要等推送成功才记）")
+            server.failing = false
+            let r2 = run(c)
+            check(r2.ok, "恢复后这一轮成功：\(r2.error ?? r2.summary)")
+            check(server.rows[a]?.deleted == true, "a 的删除补推上去了")
+            check(server.pins[b]?.pinned == true, "b 的置顶补推上去了")
+            check(c.state.notes[a]?.deleted == true && c.state.pins[b]?.pinned == true, "状态这时才记成已确认")
+        }
+
+        // 8. 切换笔记目录后：旧协调器不能把旧目录的笔记当成「本地删除」推成墓碑
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let store = makeStore(dir); let server = FakeServer(); let c = makeCoordinator(store, server)
+            let a = write(store, "旧目录的笔记", "old")!
+            _ = run(c)
+            check(server.rows[a]?.deleted == false, "旧目录的笔记在服务端")
+            let dir2 = tempDir(); defer { try? fm.removeItem(at: dir2) }
+            check(store.switchFolder(to: dir2), "切换到新目录")
+            _ = write(store, "新目录的笔记", "new")
+            let pushesBefore = server.pushes.count
+            let r = run(c)
+            check(!r.ok && (r.error ?? "").contains("目录已切换"), "旧协调器拒绝跑：\(r.error ?? r.summary)")
+            check(server.rows[a]?.deleted == false, "服务端上旧目录的笔记没有被推成墓碑")
+            let pushedAfterSwitch = server.pushes.dropFirst(pushesBefore)
+            check(pushedAfterSwitch.allSatisfy { $0.notes.allSatisfy { $0.noteId != a } }, "切换之后 a 从没出现在任何一次推送里")
+            // 生产里 SyncController 在目录变了时会重建协调器（新目录自己的 .shanji-sync.json）
+            let c2 = makeCoordinator(store, server)
+            let r2 = run(c2)
+            let newId = note(store, titled: "新目录的笔记")
+            check(r2.ok && newId != nil && server.rows[newId ?? ""]?.content == "新目录的笔记\nnew\n", "新目录的协调器正常跑：\(r2.error ?? r2.summary)")
+            check(server.rows[a]?.deleted == false, "旧目录的笔记仍然安好")
+        }
+
+        // 8b. 正在编辑（有未保存草稿）的笔记来了远端更新：本轮跳过，不写冲突副本；草稿保存后只写一份
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let store = makeStore(dir); let server = FakeServer(); let c = makeCoordinator(store, server)
+            let id = write(store, "编辑中", "初始")!
+            _ = run(c)
+            // 磁盘上先有一版本地改动（已保存、还没推）——这样远端更新到来时才是真的冲突
+            store.select(id); store.draft = "编辑中\n保存过的一版\n"; _ = store.saveNow(id: id)
+            // 然后又开始打字，有了未保存草稿
+            store.draft = "编辑中\n保存过的一版\n正在打的字\n"
+            clock += 1000
+            server.otherDevice(id, content: "编辑中\n远端改的\n", at: clock)
+            for _ in 0..<3 { _ = run(c) }
+            check(content(store, id) == "编辑中\n保存过的一版\n", "磁盘文件没被碰")
+            check(store.draft == "编辑中\n保存过的一版\n正在打的字\n", "草稿还在")
+            check(note(store, titled: "编辑中（冲突副本）") == nil, "连跑三轮也没有生成冲突副本（协调器跳过了正在编辑的这篇）")
+            check(server.rows[id]?.rev == 2, "服务端没被本地覆盖")
+            _ = store.saveNow(id: id)                                    // 草稿保存 → 本地变 dirty
+            _ = run(c)
+            let copies = store.notes.filter { $0.title == "编辑中（冲突副本）" }
+            let diag = "draftDirty=\(store.syncCurrentHasUnsavedDraft) actions=\(String(describing: c.debugLastPlan?.actions[id])) rev=\(c.state.notes[id]?.rev ?? -1) serverRev=\(server.rows[id]?.rev ?? -1)"
+            check(copies.count == 1 && content(store, copies[0].id) == "编辑中（冲突副本）\n保存过的一版\n正在打的字\n", "保存后恰好一份冲突副本（\(copies.count) 份）；\(diag)")
+            check(content(store, id) == "编辑中\n远端改的\n", "本体接了远端")
+        }
+
+        // 9. 远端覆盖本地之前留一份历史
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let store = makeStore(dir); let server = FakeServer(); let c = makeCoordinator(store, server)
+            let id = write(store, "历史", "第一版")!
+            _ = run(c)
+            clock += 1000
+            server.otherDevice(id, content: "历史\n远端改的\n", at: clock)
+            _ = run(c)
+            check(content(store, id) == "历史\n远端改的\n", "本体接了远端")
+            let historyDir = dir.appendingPathComponent(".history", isDirectory: true).appendingPathComponent(id, isDirectory: true)
+            let snaps = (try? fm.contentsOfDirectory(at: historyDir, includingPropertiesForKeys: nil)) ?? []
+            let bodies = snaps.compactMap { try? String(contentsOf: $0, encoding: .utf8) }
+            check(bodies.contains("历史\n第一版\n"), "被覆盖前的本地版本进了历史（可找回）：\(bodies)")
+        }
+
+        // 10. 远端删除后清单里不能留悬空记录，否则同一 noteId 之后被另一端恢复时永远写不进来
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let store = makeStore(dir); let server = FakeServer(); let c = makeCoordinator(store, server)
+            let id = write(store, "删了又恢复", "v1")!
+            _ = run(c)
+            clock += 1000
+            server.otherDeviceDelete(id, at: clock)
+            _ = run(c)
+            check(content(store, id) == nil, "远端删除 → 本地没了")
+            check(store.syncNoteURLs()?[id] == nil, "清单里也注销了")
+            // 另一端恢复这篇：在墓碑之上推正文（服务端的 rev 继续涨，不会被回声规则滤掉）
+            clock += 1000
+            server.otherDevice(id, content: "删了又恢复\nv2\n", at: clock)
+            let r = run(c)
+            check(r.ok, "恢复轮成功：\(r.error ?? r.summary)")
+            check(content(store, id) == "删了又恢复\nv2\n", "同一 noteId 被另一端恢复，本地能重新写进来（没有撞上「noteId 已被占用」）")
+        }
+
+        // 11. 服务器地址带尾斜杠：changes 的 //api 不能出现
+        do {
+            let client = SyncClient(baseURL: URL(string: "https://sync.example:8446/")!, token: String(repeating: "a", count: 64))
+            let seen = RunTests.collector()
+            client.interceptor = { req in
+                seen.append(req.url!.absoluteString)
+                return (200, Data(#"{"ok":true,"cursor":0,"hasMore":false,"notes":[],"pins":[]}"#.utf8))
+            }
+            RunTests.pump { _ = try? await client.health() }
+            RunTests.pump { _ = try? await client.changes(since: 0) }
+            check(seen.items.allSatisfy { !$0.contains("//api") }, "尾斜杠不产生 //api：\(seen.items)")
+            check(seen.items.last?.hasSuffix("/api/v1/changes?since=0") == true, "changes 的地址正确")
+        }
+
+        // 12. 服务端从备份恢复（库被回滚）：本地游标归零、rev 归零，笔记重新推上去
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let store = makeStore(dir); let server = FakeServer(); let c = makeCoordinator(store, server)
+            let id = write(store, "回滚测试", "v")!
+            _ = run(c)
+            server.rollback(to: 0)
+            check(server.rows[id] == nil && server.seq == 0, "服务端退回到空库")
+            var last: SyncRunResult?
+            var trace: [String] = []
+            for _ in 0..<5 where server.rows[id] == nil {
+                last = run(c); clock += 1000
+                trace.append("[\(last?.summary ?? "")|rev=\(c.state.notes[id]?.rev ?? -1)|cur=\(c.state.cursor)|rb=\(c.debugRolledBack)|sseq=\(server.seq)]")
+            }
+            check(server.rows[id]?.content == "回滚测试\nv\n", "回滚后笔记重新推上去了 \(trace)")
+            check(last?.ok == true, "最后一轮成功：\(last?.error ?? last?.summary ?? "")")
+            check(c.state.cursor <= server.seq, "本地游标不超过服务端的 seq")
+        }
+
+        // 13. 服务端回了 conflict 且 serverNote 为空（它从没见过这篇，而本地带着 baseRev>0）：
+        //     把 rev 归零重推。不归零的话每次都被拒，这篇永远同步不上去
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let store = makeStore(dir); let server = FakeServer(); let c = makeCoordinator(store, server)
+            let id = write(store, "归零重推", "v")!
+            _ = run(c)
+            check(server.rows[id]?.rev == 1, "先推上去，rev=1")
+            let pushesBeforeLosing = server.pushes.count
+            // 服务端丢了这篇，但 seq 更大、且不回 upper：客户端发现不了回滚
+            server.hideUpper = true
+            server.rows[id] = nil
+            server.seq += 10
+            clock += 1000
+            store.select(id); store.draft = "归零重推\n改过的\n"; _ = store.saveNow(id: id)
+            var last: SyncRunResult?
+            var trace: [String] = []
+            for _ in 0..<4 where server.rows[id] == nil {
+                last = run(c); clock += 1000
+                trace.append("[\(last?.summary ?? "")|rev=\(c.state.notes[id]?.rev ?? -1)|cur=\(c.state.cursor)|sseq=\(server.seq)]")
+            }
+            check(server.rows[id]?.content == "归零重推\n改过的\n", "被拒后归零 rev 重推，最终上去了：\(last?.error ?? last?.summary ?? "") \(trace)")
+            check(c.state.notes[id]?.rev == server.rows[id]?.rev, "状态里的 rev 和服务端对齐")
+            let retried = server.pushes.dropFirst(pushesBeforeLosing).filter { $0.notes.contains { $0.noteId == id && $0.baseRev == 0 } }
+            check(retried.count == 1, "恰好一次用 baseRev=0 重推（不是每轮都被拒）：\(retried.count)")
+        }
     }
+
+    // MARK: 调度层（SyncController）：触发时机、退避、目录切换、轮询
+
+    @MainActor
+    static func syncControllerTests(check: (Bool, String) -> Void, log: (String) -> Void) {
+        log("\n=== 同步调度（SyncController）")
+        let fm = FileManager.default
+        func tempDir() -> URL {
+            let d = fm.temporaryDirectory.appendingPathComponent("shanji-ctl-\(UUID().uuidString)", isDirectory: true)
+            try! fm.createDirectory(at: d, withIntermediateDirectories: true)
+            return d
+        }
+        /// 在主线程上等一个 async 调用结束（泵 RunLoop 让 @MainActor 的 Task 能执行）
+        func pump(_ body: @escaping @MainActor () async -> Void) {
+            var done = false
+            Task { @MainActor in await body(); done = true }
+            let deadline = Date().addingTimeInterval(10)
+            while !done && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        }
+        func pumpUntil(_ cond: @escaping @MainActor () -> Bool, _ what: String) {
+            let deadline = Date().addingTimeInterval(5)
+            while !cond() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+            check(cond(), what)
+        }
+        /// 一个只回「空变更」的服务端，数请求数；可切换成失败
+        final class Counting {
+            var requests = 0; var failing = false
+            var changes: [SyncRemoteNote] = []; var seq = 0
+        }
+        func makeController(_ dir: URL, _ counter: Counting, token: String = String(repeating: "a", count: 64)) -> (SyncController, NoteStore) {
+            let defaults = MemoryDefaults()
+            defaults.set(true, forKey: "shanji.sync.enabled")
+            defaults.set("https://sync.example", forKey: "shanji.sync.serverURL")
+            let store = NoteStore(directory: dir, defaults: MemoryDefaults())
+            store.showsSaveFailureAlert = false
+            store.trashHandler = { u in try fm.removeItem(at: u) }
+            let c = SyncController(store: store, defaults: defaults)
+            c.tokenProvider = { token }
+            c.pollInterval = 20_000_000   // 20ms
+            c.interceptor = { req in
+                counter.requests += 1
+                if counter.failing { return (503, Data(#"{"ok":false,"error":"down"}"#.utf8)) }
+                if req.url!.path.hasSuffix("/api/v1/changes") {
+                    return (200, try! JSONEncoder().encode(SyncChangesResponse(ok: true, cursor: counter.seq, hasMore: false,
+                                                                               notes: counter.changes, pins: [], upper: counter.seq)))
+                }
+                return (200, Data(#"{"ok":true,"notes":[],"pins":[]}"#.utf8))
+            }
+            c.reconfigure()
+            return (c, store)
+        }
+
+        // 1. 「已是最新」的一轮不能碰 saveStatus：@Published 自赋值也会发事件，ContentView 收到就 scheduleSync → 每 2 秒空转
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let counter = Counting()
+            let (c, store) = makeController(dir, counter)
+            pump { await c.syncNow(force: true) }
+            let before = store.saveStatus
+            var fired = 0
+            let sub = store.$saveStatus.sink { _ in fired += 1 }
+            // @Published 在订阅时会立刻发一次当前值，那一次不算
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            fired = 0
+            for _ in 0..<3 { pump { await c.syncNow(force: true) } }
+            check(store.saveStatus == before, "内容没变")
+            check(fired == 0, "三轮「已是最新」没有触发 saveStatus 事件（实际 \(fired) 次）——每触发一次就排一轮防抖同步")
+            _ = sub
+            // 有变化时才写
+            counter.seq = 1
+            counter.changes = [SyncRemoteNote(noteId: "r1", rev: 1, seq: 1, content: "远端\n", createdAt: nil, updatedAt: 1, deleted: false, deletedAt: nil)]
+            pump { await c.syncNow() }
+            check(store.saveStatus.hasPrefix("已同步"), "拉到东西时才更新 saveStatus：\(store.saveStatus)")
+            c.stop()
+        }
+
+        // 2. 失败退避：普通触发被跳过，手动 / 切回前台（force）不被跳过
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let counter = Counting()
+            let (c, _) = makeController(dir, counter)
+            counter.failing = true
+            pump { await c.syncNow(force: true) }
+            check(c.lastError != nil, "断网：报失败")
+            let afterFailure = counter.requests
+            pump { await c.syncNow() }
+            check(counter.requests == afterFailure, "退避期内普通触发不发请求")
+            pump { await c.syncNow(force: true) }
+            check(counter.requests > afterFailure, "force 跳过退避：手动 / 切回前台立刻重试")
+            counter.failing = false
+            pump { await c.syncNow(force: true) }
+            check(c.lastError == nil, "恢复后清掉错误")
+            c.stop()
+        }
+
+        // 3. 笔记目录切换：下一次 syncNow 先重建协调器，旧目录的笔记不会被推成墓碑
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let counter = Counting()
+            let (c, store) = makeController(dir, counter)
+            _ = store.createNote(titled: "旧目录")
+            store.select(store.notes[0].id); store.draft = "旧目录\na\n"; _ = store.saveNow(id: store.notes[0].id)
+            pump { await c.syncNow() }
+            check(counter.requests > 0, "先同步过一次")
+            let old = store.notes[0].id
+            let dir2 = tempDir(); defer { try? fm.removeItem(at: dir2) }
+            check(store.switchFolder(to: dir2), "切换目录")
+            var pushes: [SyncPushRequest] = []
+            c.interceptor = { req in
+                if req.url!.path.hasSuffix("/api/v1/push") { pushes.append(try! JSONDecoder().decode(SyncPushRequest.self, from: req.httpBody ?? Data())) }
+                return (200, Data(#"{"ok":true,"notes":[],"pins":[]}"#.utf8))
+            }
+            pump { await c.syncNow() }
+            check(c.coordinatorFolder == dir2.standardizedFileURL, "协调器换成了新目录的")
+            check(pushes.allSatisfy { $0.notes.allSatisfy { $0.noteId != old } }, "旧目录的笔记没有出现在任何推送里（没被推成墓碑）")
+            c.stop()
+        }
+
+        // 4. 切后台 stop() 后切回前台 start()：轮询要能恢复
+        do {
+            let dir = tempDir(); defer { try? fm.removeItem(at: dir) }
+            let counter = Counting()
+            let (c, _) = makeController(dir, counter)
+            check(c.isPolling, "reconfigure 后轮询在跑")
+            // 先停掉轮询、等 reconfigure 和它自己排的那次同步都跑完，后面数出来的才是轮询发的
+            c.stop()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            let quiet = counter.requests
+            check(!c.isPolling, "stop 后轮询停了")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            check(counter.requests == quiet, "停了之后不再发请求（\(counter.requests - quiet) 次）")
+            c.start()
+            check(c.isPolling, "start 后轮询恢复")
+            pumpUntil({ counter.requests > quiet }, "恢复后的轮询继续发请求")
+            c.stop()
+        }
+    }
+}
+
+extension SyncController {
+    /// 测试诊断：当前协调器绑定的目录
+    var coordinatorFolder: URL? { coordinator?.folder }
 }

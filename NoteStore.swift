@@ -1522,10 +1522,13 @@ extension NoteStore {
         guard vaultManifest != nil, !manifestWriteBlocked else {
             throw VaultFormatError.invalid("Vault 清单不可用，同步拒绝写入")
         }
-        let fm = FileManager.default
         if let existing = syncNoteURLs()?[noteId] {
             if noteId == selectedId && syncCurrentHasUnsavedDraft {
                 throw VaultFormatError.invalid("正在编辑的笔记不能被同步覆盖")
+            }
+            // 远端内容覆盖本地之前留一份历史：否则本地上一版只剩冲突副本那一条路可找回
+            if let old = try? readNoteFile(existing), old != content {
+                try? maybeSnapshot(id: noteId, old: old, new: content, force: true)
             }
             try writeNoteFile(content, to: existing)
             syncRefreshAfterExternalChange()
@@ -1555,12 +1558,29 @@ extension NoteStore {
 
     /// 远端删除：移进废纸篓（保持「可找回」）。正在编辑且有草稿的笔记由调用方先另存
     func syncTrash(noteId: String) throws {
-        guard let url = syncNoteURLs()?[noteId] else { return }
-        if noteId == selectedId && syncCurrentHasUnsavedDraft {
-            throw VaultFormatError.invalid("正在编辑的笔记不能被同步删除")
-        }
         let trash: (URL) throws -> Void = trashHandler ?? { u in try FileManager.default.trashItem(at: u, resultingItemURL: nil) }
-        try trash(url)
+        if let url = syncNoteURLs()?[noteId] {
+            if noteId == selectedId && syncCurrentHasUnsavedDraft {
+                throw VaultFormatError.invalid("正在编辑的笔记不能被同步删除")
+            }
+            try trash(url)
+            // 和手动删除一样：历史目录跟进废纸篓，保持「可找回」
+            let history = historyFolder.appendingPathComponent(noteId, isDirectory: true)
+            if isDirectory(historyFolder), FileManager.default.fileExists(atPath: history.path) {
+                try? trash(history)
+            }
+        }
+        // 清单里注销（文件已经不在了也要做）。不清的话这个 noteId 以后被另一端恢复时，
+        // syncWrite 走新建分支会撞上「noteId 已被占用」，永远恢复不了
+        if var manifest = vaultManifest, manifest.records[noteId] != nil {
+            let previous = manifest
+            manifest.remove(id: noteId)
+            vaultManifest = manifest
+            if previous.formatVersion == 1 {
+                do { try writeVaultManifest() }
+                catch { vaultManifest = previous; throw error }
+            }
+        }
         syncRefreshAfterExternalChange()
     }
 

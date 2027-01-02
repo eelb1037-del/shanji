@@ -106,12 +106,15 @@ final class SyncController: ObservableObject {
     }
     let store: NoteStore
     private let defaults: UserDefaults
-    private var coordinator: SyncCoordinator?
+    /// 当前协调器。只在 reconfigure() 里重建；读是开的（测试诊断、目录切换检查）
+    private(set) var coordinator: SyncCoordinator?
     private var debounceTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var failures = 0
     /// 测试注入：不用真 Keychain
     var tokenProvider: () -> String? = { Keychain.readToken() }
+    /// 测试注入：拦下客户端的网络请求（和 SyncClient.interceptor 同一形状）
+    var interceptor: ((URLRequest) -> (Int, Data))?
 
     init(store: NoteStore, defaults: UserDefaults) {
         self.store = store
@@ -121,12 +124,15 @@ final class SyncController: ObservableObject {
 
     var isEnabled: Bool { config.enabled && config.url != nil && (tokenProvider() ?? "").count == 64 }
 
-    /// 配置变了（设置页保存后调用）：重建协调器、立刻同步一次
+    /// 配置变了（设置页保存、笔记目录切换后调用）：重建协调器、立刻同步一次
     func reconfigure() {
         coordinator = nil
+        failures = 0
+        lastAttempt = nil
         guard isEnabled else { stop(); lastSummary = ""; return }
         let url = config.url!
         let client = SyncClient(baseURL: url, token: tokenProvider()!)
+        client.interceptor = interceptor
         let deviceId = defaults.string(forKey: "shanji.sync.deviceId") ?? {
             let id = UUID().uuidString
             defaults.set(id, forKey: "shanji.sync.deviceId")
@@ -148,14 +154,20 @@ final class SyncController: ObservableObject {
         stopPolling()
         guard isEnabled else { return }
         // 前台每 30 秒轻量拉一次
+        let interval = pollInterval
         pollTask = Task { @MainActor [weak self] in
             while let self, !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                try? await Task.sleep(nanoseconds: interval)
                 guard self.config.enabled else { return }
                 await self.syncNow()
             }
         }
     }
+
+    /// 轮询间隔（纳秒）。测试注入
+    var pollInterval: UInt64 = 30_000_000_000
+    /// 轮询是否在跑（切回前台后要能恢复）
+    var isPolling: Bool { pollTask != nil }
 
     func stop() {
         stopPolling()
@@ -177,16 +189,22 @@ final class SyncController: ObservableObject {
         }
     }
 
-    /// 切回前台 / 手动
-    func syncNow() async {
-        guard let c = coordinator, isEnabled else { return }
+    /// 切回前台 / 手动 / 防抖 / 轮询。force 跳过失败退避：手动点和切回前台不能被静默吞掉
+    func syncNow(force: Bool = false) async {
+        guard isEnabled else { return }
+        // 笔记目录被切换过：协调器还抱着旧目录的状态文件，照它跑会把旧目录的笔记全推成墓碑。先重建
+        if let c = coordinator, c.folder != store.syncFolder.standardizedFileURL {
+            reconfigure()
+            return
+        }
+        guard let c = coordinator else { return }
         if syncing { return }
         syncing = true
         defer { syncing = false }
         let backoff = [5.0, 15.0, 60.0, 300.0][min(failures, 3)]
-        if failures > 0 {
+        if !force, failures > 0, let last = lastAttempt, Date().timeIntervalSince(last) < backoff {
             // 退避：上一轮失败后等一会儿再试。调用方不阻塞——这里只跳过本轮，由下一次触发再来
-            if let last = lastAttempt, Date().timeIntervalSince(last) < backoff { return }
+            return
         }
         lastAttempt = Date()
         let r = await c.runOnce()
@@ -194,7 +212,10 @@ final class SyncController: ObservableObject {
             failures = 0
             lastError = nil
             lastSummary = r.summary
-            store.saveStatus = r.summary == "已是最新" ? store.saveStatus : "已同步 · \(r.summary) \(clockString(Date()))"
+            // saveStatus 是 @Published，自赋值也会触发 ContentView 的 onReceive → scheduleSync，
+            // 每两秒空转一轮。只在真的变了时才写
+            let text = r.summary == "已是最新" ? store.saveStatus : "已同步 · \(r.summary) \(clockString(Date()))"
+            if store.saveStatus != text { store.saveStatus = text }
         } else {
             failures += 1
             lastError = r.error
@@ -269,7 +290,7 @@ struct SyncSettingsSection: View {
             HStack {
                 Button("测试连接") { Task { await test() } }
                     .controlSize(.small).disabled(testing || controller.syncing)
-                Button("立即同步") { Task { await controller.syncNow() } }
+                Button("立即同步") { Task { await controller.syncNow(force: true) } }
                     .controlSize(.small).disabled(!controller.isEnabled || controller.syncing)
                 Button("保存") { save() }
                     .controlSize(.small).disabled(!draftEnabled && draftURL.isEmpty && draftToken.isEmpty)

@@ -395,7 +395,9 @@ struct ContentView: View {
                 // 切回前台:吸收外部编辑器对当前笔记的修改
                 store.syncExternalEdits()
                 store.startChangePolling()
-                Task { await sync.syncNow() }
+                // 后台时 stop() 把轮询也停了，这里要重新起来
+                sync.start()
+                Task { await sync.syncNow(force: true) }
             } else {
                 store.stopChangePolling()
                 store.flushPendingSave()
@@ -1369,8 +1371,9 @@ struct AppearanceSheet: View {
         panel.allowsMultipleSelection = false
         panel.directoryURL = store.folder
         panel.prompt = "选择目录"
-        if panel.runModal() == .OK, let url = panel.url {
-            _ = store.switchFolder(to: url)
+        if panel.runModal() == .OK, let url = panel.url, store.switchFolder(to: url) {
+            // 协调器抱着的是旧目录的状态文件：不重建的话，旧目录的笔记会被当成「本地删除」推成墓碑
+            sync.reconfigure()
         }
     }
 
