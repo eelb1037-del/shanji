@@ -5,31 +5,31 @@
 #   backup-m8.sh          拉一次
 #   平时由 systemd --user 的 timer 定时跑（见 shanji-sync-backup.timer / .service）
 #
-# 做法：远端用 backup-snapshot.mjs 做一份一致的快照（服务在跑也没问题），scp 回来，校验能打开后再落位。
+# 远端的 authorized_keys 给 M8 这把钥匙配了强制命令：不管请求什么，都只会做一份 SQLite 在线备份
+# 快照（服务在跑也没问题）并把文件内容写到 stdout。所以这里只需要 ssh 一下、把输出存成文件。
+# 专用密钥：~/.ssh/id_ed25519_shanji_backup（只在 M8 上，只对这一条命令有用）
 set -euo pipefail
 
-SRC_HOST="eelb1037@10.66.66.1"
-SRC_DIR="/home/eelb1037/services/shanji-sync"
+SSH_KEY="${HOME}/.ssh/id_ed25519_shanji_backup"
+SRC="eelb1037@10.66.66.1"
 DEST="${HOME}/backups/shanji-sync"
 KEEP=14          # 每天一份的话保留两周
 
 mkdir -p "$DEST"
 STAMP=$(date +%Y%m%d-%H%M%S)
 OUT="$DEST/shanji-sync-${STAMP}.db"
-REMOTE_TMP="$SRC_DIR/data/.backup-${STAMP}.db"
+# 任何一步失败都不留半截文件
+trap 'rm -f "$OUT.tmp" "$OUT.tmp-shm" "$OUT.tmp-wal"' EXIT
 
-# 远端：先删上一次可能残留的临时快照，再做新的
-ssh -o BatchMode=yes -o ConnectTimeout=10 "$SRC_HOST" \
-  "cd '$SRC_DIR' && rm -f data/.backup-*.db && node/bin/node backup-snapshot.mjs data/shanji-sync.db '$REMOTE_TMP'"
+umask 077
+ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=15 -o IdentitiesOnly=yes "$SRC" backup > "$OUT.tmp"
 
-# 拉回来
-scp -q -o BatchMode=yes -o ConnectTimeout=10 "$SRC_HOST:$REMOTE_TMP" "$OUT.tmp"
-ssh -o BatchMode=yes -o ConnectTimeout=10 "$SRC_HOST" "rm -f '$REMOTE_TMP'"
-
-# 校验：必须是个能打开、有 notes 表和 seq 的 sqlite 库，否则不落位
+# 校验：必须是个能打开、有 notes 表和 seq 的 sqlite 库，否则不落位。
+# 备份快照是单个自包含的文件，用 immutable URI 打开：sqlite 不会在旁边生成 -wal/-shm（只读打开也会生成）
 node -e "
 const { DatabaseSync } = require('node:sqlite');
-const db = new DatabaseSync(process.argv[1], { readOnly: true });
+const { pathToFileURL } = require('node:url');
+const db = new DatabaseSync(pathToFileURL(process.argv[1]).href + '?immutable=1', { readOnly: true });
 const notes = db.prepare('SELECT COUNT(*) AS n FROM notes').get().n;
 const seq = db.prepare(\"SELECT value FROM meta WHERE key = 'seq'\").get().value;
 db.close();
@@ -38,6 +38,7 @@ console.log('notes=' + notes + ' seq=' + seq);
 
 chmod 600 "$OUT.tmp"
 mv "$OUT.tmp" "$OUT"
+trap - EXIT
 
 # 只保留最近 KEEP 份
 ls -1t "$DEST"/shanji-sync-*.db 2>/dev/null | tail -n +$((KEEP + 1)) | while read -r old; do rm -f "$old"; done

@@ -58,6 +58,10 @@ else
   echo "Token 已存在，保留"
 fi
 
+echo "-- 备份用的强制命令脚本（给 M8 的专用钥匙）"
+# 必须可执行；authorized_keys 里那行 command= 指向它（见 deploy/README.md）
+chmod 700 backup-serve.sh
+
 echo "-- systemd --user"
 mkdir -p ~/.config/systemd/user
 cp deploy/shanji-sync.service ~/.config/systemd/user/shanji-sync.service
