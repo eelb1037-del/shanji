@@ -1588,10 +1588,13 @@ extension NoteStore {
         let fm = FileManager.default
         var stem = wanted.isEmpty ? "未命名" : wanted
         var suffix = 2
+        // 库目录里可能有另一端（鸿蒙）经同步盘放过来的 .txt；同名 .md/.txt 算占用，避免新文件把它盖掉或混淆
         func reserved(_ candidate: String) -> Bool {
-            let file = candidate + ".md"
-            return fm.fileExists(atPath: folder.appendingPathComponent(file).path)
-                || vaultManifest?.records.contains(where: { $0.value["file"] as? String == file }) == true
+            ["md", "txt"].contains { ext in
+                let file = candidate + "." + ext
+                return fm.fileExists(atPath: folder.appendingPathComponent(file).path)
+                    || vaultManifest?.records.contains(where: { $0.value["file"] as? String == file }) == true
+            }
         }
         while reserved(stem) {
             stem = "\(wanted)-\(suffix)"
