@@ -12,7 +12,8 @@ set -euo pipefail
 HOST="${SHANJI_SYNC_HOST:-eelb1037@47.103.30.185}"
 PUBLIC_IP=47.103.30.185
 REMOTE_DIR=/home/eelb1037/services/shanji-sync
-PORT=8446
+PORT=8446          # Caddy 对外的端口
+INTERNAL_PORT=8097  # 后端监听的回环端口。必须和对外端口不同，否则 Caddy 和后端抢同一个端口
 NODE_VERSION=v24.24.0
 NODE_SHA256=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17   # nodejs.org 官方 SHASUMS256.txt 里的 linux-x64 包
 
@@ -48,10 +49,12 @@ fi
 echo "-- Token"
 if [ ! -f env ]; then
   umask 077
-  printf 'SHANJI_SYNC_TOKEN=%s\nSHANJI_SYNC_HOST=127.0.0.1\nSHANJI_SYNC_PORT=%s\n' "\$(openssl rand -hex 32)" "${PORT}" > env
+  printf 'SHANJI_SYNC_TOKEN=%s\nSHANJI_SYNC_HOST=127.0.0.1\nSHANJI_SYNC_PORT=%s\n' "\$(openssl rand -hex 32)" "${INTERNAL_PORT}" > env
   echo "已生成新的 Token（${REMOTE_DIR}/env，权限 600）"
 else
   chmod 600 env
+  # 端口改过的话更新 env 里的那一行，Token 不动
+  sed -i 's/^SHANJI_SYNC_PORT=.*/SHANJI_SYNC_PORT=${INTERNAL_PORT}/' env
   echo "Token 已存在，保留"
 fi
 
@@ -69,25 +72,25 @@ echo "-- 自检"
 . ./env
 code=""
 for i in 1 2 3 4 5 6 7 8 9 10; do
-  code=\$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer \$SHANJI_SYNC_TOKEN" http://127.0.0.1:${PORT}/api/v1/health || true)
+  code=\$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer \$SHANJI_SYNC_TOKEN" http://127.0.0.1:${INTERNAL_PORT}/api/v1/health || true)
   [ "\$code" = "200" ] && break
   sleep 0.5
 done
 echo "服务状态: \$(systemctl --user is-active shanji-sync.service)   health → HTTP \${code:-无响应}"
-echo "监听: \$(ss -ltn | grep ':${PORT} ' | awk '{print \$4}')"
+echo "监听: \$(ss -ltn | grep ':${INTERNAL_PORT} ' | awk '{print \$4}')"
 if [ "\$code" != "200" ]; then
   echo "服务没起来，日志："; journalctl --user -u shanji-sync -n 20 --no-pager; exit 1
 fi
 
 if [ "${WITH_CADDY}" = "1" ]; then
   echo "-- Caddy + ufw"
-  if grep -q "shanji-sync\\|:8446" /etc/caddy/Caddyfile 2>/dev/null; then
-    echo "Caddyfile 里已经有 8446 的站点段，不重复添加"
+  if sudo -n grep -q 'shanji-sync' /etc/caddy/Caddyfile 2>/dev/null; then
+    echo "Caddyfile 里已经有 shanji-sync 的站点段，不重复添加"
   else
     sudo -n cp /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak-\$(date +%Y%m%d-%H%M%S)
     sudo -n tee -a /etc/caddy/Caddyfile >/dev/null <<'CADDY'
 
-# 闪记跨端同步（shanji-sync）。后端只监听 127.0.0.1:8446；TLS 由 Caddy 用 ACME 短期 IP 证书终止
+# 闪记跨端同步（shanji-sync）。后端只监听 127.0.0.1:${INTERNAL_PORT}；TLS 由 Caddy 用 ACME 短期 IP 证书终止
 https://${PUBLIC_IP}:8446 {
 	tls {
 		issuer acme {
@@ -98,23 +101,42 @@ https://${PUBLIC_IP}:8446 {
 
 	encode zstd gzip
 
-		header {
-			Strict-Transport-Security "max-age=31536000"
-			X-Content-Type-Options nosniff
-			-Server
-		}
-
-		reverse_proxy 127.0.0.1:8446
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		-Server
 	}
+
+	reverse_proxy 127.0.0.1:${INTERNAL_PORT}
+}
 CADDY
     echo "已追加 Caddy 站点段（原文件备份为 Caddyfile.bak-*）"
   fi
-  if sudo -n caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1; then
-    sudo -n systemctl reload caddy && echo "Caddy 已重载"
-  else
-    echo "!!! Caddyfile 校验失败，Caddy 没有重载。用备份恢复：sudo cp /etc/caddy/Caddyfile.bak-* /etc/caddy/Caddyfile"
+  # restart 前的两道检查，任一不过就还原备份、不碰 Caddy：
+  # 1) 对外端口不能被别的进程占着（caddy validate 不会实际绑定端口，查不出这个；上一次就是后端占了 8446 导致 Caddy 起不来）
+  if ss -ltn | awk '{print \$4}' | grep -q -E '[:.]'"${PORT}"'\$'; then
+    echo "!!! 对外端口 ${PORT} 已经被占用：\$(ss -ltnp | grep -E '[:.]${PORT} ' | sed -E 's/ +/ /g' | cut -c1-120)。不动 Caddy"
+    BACKUP=\$(sudo -n ls -1t /etc/caddy/Caddyfile.bak-* | head -1); sudo -n cp "\$BACKUP" /etc/caddy/Caddyfile
+    echo "已还原 Caddyfile"; exit 1
+  fi
+  # 2) 配置本身要合法
+  if ! sudo -n caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1; then
+    echo "!!! Caddyfile 校验失败，不动 Caddy"
+    BACKUP=\$(sudo -n ls -1t /etc/caddy/Caddyfile.bak-* | head -1); sudo -n cp "\$BACKUP" /etc/caddy/Caddyfile
+    echo "已还原 Caddyfile。检查：sudo caddy validate --config /etc/caddy/Caddyfile"; exit 1
+  fi
+  # 这台机器的 Caddyfile 开头是 admin off：reload 推不进新配置，只能 restart（其它站点会中断一两秒）。
+  # restart 后多等几秒再确认：没起来（或者起来了但老端口没回来）就用备份还原再 restart，保证原有服务回来
+  sudo -n systemctl restart caddy || true
+  sleep 5
+  if [ "\$(systemctl is-active caddy)" != "active" ] || ! ss -ltn | awk '{print \$4}' | grep -q -E '[:.]'"${PORT}"'\$'; then
+    echo "!!! Caddy 重启后没有正常监听，正在用备份还原"
+    BACKUP=\$(sudo -n ls -1t /etc/caddy/Caddyfile.bak-* | head -1); sudo -n cp "\$BACKUP" /etc/caddy/Caddyfile
+    sudo -n systemctl restart caddy; sleep 4
+    echo "还原后 Caddy: \$(systemctl is-active caddy)。原有服务应该恢复了；同步入口没有启用"
     exit 1
   fi
+  echo "Caddy 已重启（新配置生效）"
   sudo -n ufw allow ${PORT}/tcp comment 'shanji-sync' >/dev/null && echo "ufw 已放行 ${PORT}/tcp"
 fi
 EOF
